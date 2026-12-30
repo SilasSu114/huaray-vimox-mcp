@@ -63,7 +63,7 @@ except Exception:
     HAS_CV2 = False
 
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 BASE_DIR = Path(__file__).resolve().parent
 UI_PATH = BASE_DIR / "ui.html"
 CAPTURE_DIR = BASE_DIR / "captures"
@@ -584,12 +584,118 @@ class InteractiveCaptureRequest:
         }
 
 
-def _downsample_gray(rgb: np.ndarray, target_w: int = 160) -> np.ndarray:
-    """Fast pure-numpy grayscale downsampling (returns float32 2D array in [0, 255])."""
+def _apply_hw_white_balance(mod: Any, cam: Any, mode: str = "Continuous") -> str:
+    """Best-effort enable hardware BalanceWhiteAuto on Huaray IMV cameras.
+
+    Returns the effective mode string ('Continuous', 'Once', or 'unsupported').
+    """
+    handle = getattr(cam, "_handle", None)
+    sdk = getattr(getattr(mod, "huaray_camera", None), "sdk", None)
+    if handle is None or sdk is None or not hasattr(sdk, "set_enum_symbol"):
+        return "unsupported"
+    if hasattr(sdk, "feature_access"):
+        try:
+            acc = sdk.feature_access(handle, "BalanceWhiteAuto")
+            if not acc.get("available", True) or not acc.get("writable", True):
+                return "unsupported"
+        except Exception:
+            pass
+    candidates = [mode] if mode in ("Once", "Off") else ["Continuous", "Once"]
+    for candidate in candidates:
+        try:
+            sdk.set_enum_symbol(handle, "BalanceWhiteAuto", candidate)
+            return candidate
+        except Exception:
+            continue
+    return "unsupported"
+
+
+def _downsample_rgb(rgb: np.ndarray, target_w: int = 160) -> np.ndarray:
+    """Fast pure-numpy RGB downsampling (returns float32 H'xW'x3 array in [0, 255])."""
     h, w = rgb.shape[:2]
     step = max(1, int(round(w / float(target_w))))
-    sub = rgb[::step, ::step, :3].astype(np.float32)
+    return np.ascontiguousarray(rgb[::step, ::step, :3], dtype=np.float32)
+
+
+def _downsample_gray(rgb: np.ndarray, target_w: int = 160) -> np.ndarray:
+    """Fast pure-numpy grayscale downsampling (returns float32 2D array in [0, 255])."""
+    sub = _downsample_rgb(rgb, target_w=target_w)
     return 0.299 * sub[:, :, 0] + 0.587 * sub[:, :, 1] + 0.114 * sub[:, :, 2]
+
+
+class WhiteBalanceProcessor:
+    """Pure-numpy continuous software white balance + gentle anti-haze contrast stabilizer.
+
+    Eliminates yellow cast and washed-out gray look even on cameras without hardware BalanceWhiteAuto
+    or under mixed fluorescent lab lighting. Uses EMA-smoothed Gray-World gains with highlight/shadow
+    exclusion so large colored objects do not swing the white balance abruptly.
+    """
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = bool(enabled)
+        self.gains = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+        self.locked = False  # True after user clicks "one-shot WB calibration" on neutral background
+        self.hw_mode: str = "unknown"
+
+    def _estimate_gains(self, rgb: np.ndarray, use_border: bool = False) -> np.ndarray:
+        sub = _downsample_rgb(rgb, target_w=128)
+        if use_border:
+            h, w = sub.shape[:2]
+            bw = max(4, w // 10)
+            bh = max(4, h // 10)
+            pixels = np.concatenate(
+                [
+                    sub[:bh, :, :].reshape(-1, 3),
+                    sub[-bh:, :, :].reshape(-1, 3),
+                    sub[:, :bw, :].reshape(-1, 3),
+                    sub[:, -bw:, :].reshape(-1, 3),
+                ],
+                axis=0,
+            )
+        else:
+            pixels = sub.reshape(-1, 3)
+
+        lum = 0.299 * pixels[:, 0] + 0.587 * pixels[:, 1] + 0.114 * pixels[:, 2]
+        valid = pixels[(lum > 22.0) & (lum < 245.0)]
+        if valid.shape[0] < 32:
+            return np.array([1.0, 1.0, 1.0], dtype=np.float32)
+
+        means = np.maximum(np.mean(valid, axis=0), 1.0)
+        avg_gray = float(np.mean(means))
+        raw = avg_gray / means
+        return np.clip(raw, 0.72, 1.48).astype(np.float32)
+
+    def calibrate_once(self, rgb: np.ndarray) -> list[float]:
+        """Lock RGB gains from the current neutral scene/white card."""
+        self.gains = self._estimate_gains(rgb, use_border=False)
+        self.locked = True
+        self.enabled = True
+        return [round(float(x), 3) for x in self.gains]
+
+    def set_enabled(self, enabled: bool, unlock: bool = True) -> None:
+        self.enabled = bool(enabled)
+        if unlock:
+            self.locked = False
+        if not self.enabled:
+            self.gains = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+
+    def apply(self, rgb: np.ndarray, update_gains: bool = True) -> np.ndarray:
+        if not self.enabled:
+            return rgb
+        if update_gains and not self.locked:
+            est = self._estimate_gains(rgb, use_border=True)
+            # Gentle EMA keeps color stable while adapting smoothly to lighting changes
+            self.gains = 0.85 * self.gains + 0.15 * est
+        out = rgb.astype(np.float32) * self.gains[None, None, :]
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+    def to_status(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "locked": self.locked,
+            "hw_mode": self.hw_mode,
+            "gains": [round(float(x), 3) for x in self.gains],
+        }
 
 
 def _estimate_shaded_background(gray: np.ndarray) -> np.ndarray:
@@ -659,8 +765,8 @@ class AutoSwapDetector:
     hold_sec: float = 1.0
     change_thresh: float = 10.0
     motion_thresh: float = 4.0
-    fg_thresh: float = 26.0
-    min_area_ratio: float = 0.012
+    fg_thresh: float = 38.0
+    min_area_ratio: float = 0.003
     max_area_ratio: float = 0.85
     edge_margin_pct: float = 2.5
     require_complete: bool = True
@@ -669,9 +775,9 @@ class AutoSwapDetector:
     # Runtime state
     state: str = "idle"
     status_text: str = "未开启"
-    bg_frame: np.ndarray | None = None
+    bg_frame: np.ndarray | None = None  # H'xW'x3 float32 RGB
     prev_gray: np.ndarray | None = None
-    ref_gray: np.ndarray | None = None
+    ref_rgb: np.ndarray | None = None
     change_seen: bool = False
     stable_since: float | None = None
     last_trigger_ts: float = 0.0
@@ -704,7 +810,7 @@ class AutoSwapDetector:
         if motion_thresh is not None:
             self.motion_thresh = round(max(0.5, min(30.0, float(motion_thresh))), 1)
         if fg_thresh is not None:
-            self.fg_thresh = round(max(8.0, min(100.0, float(fg_thresh))), 1)
+            self.fg_thresh = round(max(10.0, min(140.0, float(fg_thresh))), 1)
         if edge_margin_pct is not None:
             self.edge_margin_pct = round(max(0.0, min(15.0, float(edge_margin_pct))), 1)
         if require_complete is not None:
@@ -724,8 +830,8 @@ class AutoSwapDetector:
                 self.status_text = "未开启"
 
     def set_background(self, rgb: np.ndarray) -> None:
-        self.bg_frame = _downsample_gray(rgb)
-        self.prev_gray = self.bg_frame.copy()
+        self.bg_frame = _downsample_rgb(rgb)
+        self.prev_gray = 0.299 * self.bg_frame[:, :, 0] + 0.587 * self.bg_frame[:, :, 1] + 0.114 * self.bg_frame[:, :, 2]
         self.reset_waiting()
 
     def clear_background(self) -> None:
@@ -733,7 +839,7 @@ class AutoSwapDetector:
         self.reset_waiting()
 
     def reset_waiting(self) -> None:
-        self.ref_gray = None
+        self.ref_rgb = None
         self.change_seen = True
         self.stable_since = None
         self.stable_elapsed_sec = 0.0
@@ -741,32 +847,35 @@ class AutoSwapDetector:
             self.state = "waiting_object"
             self.status_text = "等待完整物品进入画面"
 
-    def _analyze_object(self, gray: np.ndarray) -> tuple[bool, bool, float, list[float] | None, str]:
-        h, w = gray.shape
-        if self.bg_frame is not None and self.bg_frame.shape == gray.shape:
-            # Align global exposure/LED brightness drift using border median residual
-            raw_diff = gray - self.bg_frame
+    def _analyze_object(self, sub_rgb: np.ndarray) -> tuple[bool, bool, float, list[float] | None, str]:
+        h, w = sub_rgb.shape[:2]
+        if self.bg_frame is not None and self.bg_frame.shape == sub_rgb.shape:
+            # Align per-channel global exposure/AWB brightness drift using border median residual
+            raw_diff = sub_rgb - self.bg_frame
             bw = max(3, min(8, w // 18))
             bh = max(3, min(8, h // 18))
-            border_drift = float(
-                np.median(
-                    np.concatenate(
-                        [
-                            raw_diff[:bh, :].ravel(),
-                            raw_diff[-bh:, :].ravel(),
-                            raw_diff[:, :bw].ravel(),
-                            raw_diff[:, -bw:].ravel(),
-                        ]
-                    )
-                )
+            border_pixels = np.concatenate(
+                [
+                    raw_diff[:bh, :, :].reshape(-1, 3),
+                    raw_diff[-bh:, :, :].reshape(-1, 3),
+                    raw_diff[:, :bw, :].reshape(-1, 3),
+                    raw_diff[:, -bw:, :].reshape(-1, 3),
+                ],
+                axis=0,
             )
-            diff_bg = np.abs(raw_diff - border_drift)
+            border_drift = np.median(border_pixels, axis=0)
+            adj = raw_diff - border_drift[None, None, :]
         else:
-            # Smooth 2D shaded background removes uneven white-table shadows & ceiling reflections
-            bg_plane = _estimate_shaded_background(gray)
-            diff_bg = np.abs(gray - bg_plane)
+            # Smooth 2D shaded RGB background removes uneven table shadows while keeping true color contrast
+            bg_plane = np.stack(
+                [_estimate_shaded_background(sub_rgb[:, :, c]) for c in range(3)],
+                axis=2,
+            )
+            adj = sub_rgb - bg_plane
 
-        fg_raw = diff_bg > self.fg_thresh
+        # 3-channel Euclidean RGB color distance: catches red/blue/green parts even at equal luminance!
+        color_dist = np.sqrt(np.sum(adj * adj, axis=2))
+        fg_raw = color_dist > self.fg_thresh
         fg = _morph_majority_3x3(fg_raw)
         fg_ratio = float(fg.mean())
         if fg_ratio < self.min_area_ratio:
@@ -774,9 +883,9 @@ class AutoSwapDetector:
         if fg_ratio > self.max_area_ratio:
             return True, False, fg_ratio, [0.0, 0.0, 1.0, 1.0], "too_large"
 
-        # Require meaningful pixel support per row/col so faint edge wisps never stretch the bbox
-        min_col_hits = max(3, int(h * 0.03))
-        min_row_hits = max(3, int(w * 0.03))
+        # Require meaningful pixel support per row/col so faint specks never stretch the bbox
+        min_col_hits = max(2, int(h * 0.018))
+        min_row_hits = max(2, int(w * 0.018))
         col_hits = np.where(fg.sum(axis=0) >= min_col_hits)[0]
         row_hits = np.where(fg.sum(axis=1) >= min_row_hits)[0]
         if col_hits.size == 0 or row_hits.size == 0:
@@ -803,21 +912,22 @@ class AutoSwapDetector:
 
     def process(self, rgb: np.ndarray, now_mono: float) -> bool:
         """Process one preview RGB frame. Returns True exactly when auto-swap capture should fire."""
-        gray = _downsample_gray(rgb)
+        sub_rgb = _downsample_rgb(rgb)
+        gray = 0.299 * sub_rgb[:, :, 0] + 0.587 * sub_rgb[:, :, 1] + 0.114 * sub_rgb[:, :, 2]
         if self.prev_gray is None or self.prev_gray.shape != gray.shape:
             self.frame_diff = 0.0
         else:
             self.frame_diff = float(np.mean(np.abs(gray - self.prev_gray)))
         self.prev_gray = gray
 
-        present, complete, fg_ratio, bbox, obj_reason = self._analyze_object(gray)
+        present, complete, fg_ratio, bbox, obj_reason = self._analyze_object(sub_rgb)
         self.object_present = present
         self.object_complete = complete
         self.fg_ratio = round(fg_ratio, 4)
         self.bbox_norm = bbox
 
-        if self.ref_gray is not None and self.ref_gray.shape == gray.shape:
-            self.ref_diff = float(np.mean(np.abs(gray - self.ref_gray)))
+        if self.ref_rgb is not None and self.ref_rgb.shape == sub_rgb.shape:
+            self.ref_diff = float(np.mean(np.abs(sub_rgb - self.ref_rgb)))
         else:
             self.ref_diff = 0.0
 
@@ -837,7 +947,7 @@ class AutoSwapDetector:
             return False
 
         # After capturing an item, require an actual swap (significant scene change or object removed)
-        if self.ref_gray is not None and not self.change_seen:
+        if self.ref_rgb is not None and not self.change_seen:
             if (not present) or (self.ref_diff >= self.change_thresh):
                 self.change_seen = True
             else:
@@ -881,7 +991,7 @@ class AutoSwapDetector:
 
         if elapsed >= self.hold_sec:
             # Fire! Lock reference to avoid re-capturing the exact same stationary item.
-            self.ref_gray = gray.copy()
+            self.ref_rgb = sub_rgb.copy()
             self.change_seen = False
             self.stable_since = None
             self.stable_elapsed_sec = 0.0
@@ -972,6 +1082,9 @@ class CameraService:
 
         # Auto-capture on item swap once a complete object stays stationary >= hold_sec
         self._auto_swap = AutoSwapDetector()
+
+        # Continuous white balance (hardware BalanceWhiteAuto + software Gray-World fallback)
+        self._wb = WhiteBalanceProcessor(enabled=True)
 
         # Interactive popup capture state
         self._last_ui_heartbeat = 0.0
@@ -1113,6 +1226,7 @@ class CameraService:
                 )
                 cam.open(serial=chosen.serial, params=params)
                 self._exposure_range, self._gain_range = _probe_huaray_ranges(mod, cam)
+                self._wb.hw_mode = _apply_hw_white_balance(mod, cam, "Continuous") if self._wb.enabled else "off"
                 try:
                     cur = cam.get_current_params()
                     self._exposure_us = float(cur.exposure_us)
@@ -1182,6 +1296,25 @@ class CameraService:
             self._gain = new_gain
             return self.status()
 
+    def configure_wb(self, enabled: bool | None = None, calibrate_once: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if calibrate_once:
+                if not self._connected or self._camera is None:
+                    raise RuntimeError("相机尚未连接，无法执行一键白平衡校准。")
+                if self._backend == "huaray":
+                    self._wb.hw_mode = _apply_hw_white_balance(self._huaray_mod, self._camera, "Once")
+                raw = self._grab_raw_rgb_locked()
+                self._wb.calibrate_once(raw)
+                return self.status()
+            if enabled is not None:
+                self._wb.set_enabled(bool(enabled), unlock=True)
+                if self._connected and self._camera is not None and self._backend == "huaray":
+                    if enabled:
+                        self._wb.hw_mode = _apply_hw_white_balance(self._huaray_mod, self._camera, "Continuous")
+                    else:
+                        self._wb.hw_mode = _apply_hw_white_balance(self._huaray_mod, self._camera, "Off")
+            return self.status()
+
     def configure_capture(self, auto_capture: bool | None = None, interval_sec: float | None = None) -> dict[str, Any]:
         with self._lock:
             if interval_sec is not None:
@@ -1230,13 +1363,19 @@ class CameraService:
             )
             return self.status()
 
-    def _grab_rgb_locked(self) -> np.ndarray:
+    def _grab_raw_rgb_locked(self) -> np.ndarray:
         if not self._connected or self._camera is None:
             raise RuntimeError("相机未连接。")
         if self._backend in ("sim", "webcam"):
             return self._camera.capture_rgb()
         res = self._camera.capture_frame("rgb8")
         return res.image
+
+    def _grab_rgb_locked(self) -> np.ndarray:
+        raw = self._grab_raw_rgb_locked()
+        if self._backend == "sim":
+            return raw
+        return self._wb.apply(raw, update_gains=True)
 
     def _save_captured_frame_locked(self, rgb: np.ndarray, reason: str) -> CapturedFrame:
         self._capture_seq += 1
@@ -1554,6 +1693,7 @@ class CameraService:
                 "gain_range": [self._gain_range[0], self._gain_range[1]],
                 "auto_capture": self._auto_capture,
                 "auto_swap": self._auto_swap.to_status(),
+                "white_balance": self._wb.to_status(),
                 "interval_sec": self._interval_sec,
                 "interval_range": [INTERVAL_MIN_SEC, INTERVAL_MAX_SEC],
                 "preview_fps": round(self._preview_fps, 1),
@@ -1644,12 +1784,14 @@ MCP_TOOLS = [
     },
     {
         "name": "camera_set_params",
-        "description": "热更新相机手动曝光时间（微秒）与增益，自动适配当前相机的合法范围（可先用 camera_status 查看 exposure_range 与 gain_range）。",
+        "description": "热更新相机手动曝光时间（微秒）、增益与白平衡开关（支持自动保持白平衡或一键白平衡校准消除泛黄/灰蒙）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "exposure_us": {"type": "number", "minimum": 1, "description": "曝光时间（微秒），例如 10000 表示 10ms"},
                 "gain": {"type": "number", "minimum": 0.1, "description": "增益值（多数华睿相机从 1.0 起步，请勿传 0）"},
+                "auto_wb": {"type": "boolean", "description": "是否持续保持自动白平衡（默认开启，消除泛黄/灰蒙）"},
+                "wb_once": {"type": "boolean", "description": "设为 true 时按当前画面一键校准并锁定白平衡"},
             },
             "additionalProperties": False,
         },
@@ -1715,7 +1857,7 @@ MCP_TOOLS = [
                 "hold_sec": {"type": "number", "minimum": 0.3, "maximum": 10.0, "default": 1.0, "description": "完整物品静止等待秒数（默认 1.0 秒）"},
                 "change_thresh": {"type": "number", "minimum": 2, "maximum": 60, "description": "换件变化灵敏度（越小越灵敏，默认 10）"},
                 "motion_thresh": {"type": "number", "minimum": 0.5, "maximum": 30, "description": "静止判定阈值（默认 4）"},
-                "fg_thresh": {"type": "number", "minimum": 8, "maximum": 100, "description": "前景与背景色差阈值（默认 26，阴影重可调高）"},
+                "fg_thresh": {"type": "number", "minimum": 10, "maximum": 140, "description": "前景与背景 RGB 色差阈值（默认 38，阴影重可调高）"},
                 "edge_margin_pct": {"type": "number", "minimum": 0, "maximum": 15, "description": "完整入镜安全边距百分比（默认 2.5%）"},
                 "require_complete": {"type": "boolean", "default": True, "description": "是否严格要求物品不靠边截断（关闭则换件静止即拍）"},
             },
@@ -1902,7 +2044,14 @@ class McpDispatcher:
             return [{"type": "text", "text": json.dumps(st, ensure_ascii=False, indent=2)}]
 
         if name == "camera_set_params":
-            st = self.cam.set_params(exposure_us=args.get("exposure_us"), gain=args.get("gain"))
+            st = self.cam.status()
+            if args.get("exposure_us") is not None or args.get("gain") is not None:
+                st = self.cam.set_params(exposure_us=args.get("exposure_us"), gain=args.get("gain"))
+            if args.get("wb_once") or args.get("auto_wb") is not None:
+                st = self.cam.configure_wb(
+                    enabled=args.get("auto_wb"),
+                    calibrate_once=bool(args.get("wb_once", False)),
+                )
             return [{"type": "text", "text": json.dumps(st, ensure_ascii=False, indent=2)}]
 
         if name == "open_preview_window":
@@ -2219,6 +2368,14 @@ def make_handler(cam: CameraService, mcp: McpDispatcher):
                     self._send_json(HTTPStatus.OK, cam.disconnect())
                 elif path == "/api/params":
                     self._send_json(HTTPStatus.OK, cam.set_params(exposure_us=body.get("exposure_us"), gain=body.get("gain")))
+                elif path == "/api/wb/config":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        cam.configure_wb(
+                            enabled=body.get("enabled"),
+                            calibrate_once=bool(body.get("calibrate_once", False)),
+                        ),
+                    )
                 elif path == "/api/capture/config":
                     self._send_json(
                         HTTPStatus.OK,

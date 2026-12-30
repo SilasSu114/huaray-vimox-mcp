@@ -172,7 +172,41 @@ def test_auto_swap_detector_unit() -> None:
     )
     x0, y0, x1, y1 = det_shade.bbox_norm or [0, 0, 1, 1]
     assert x0 > 0.30 and x1 < 0.70 and y0 > 0.25 and y1 < 0.75, f"Bbox not tight around small part: {det_shade.bbox_norm}"
-    print("[PASS] Unit test: AutoSwapDetector (empty/partial/hold-1s/no-dup/swap/shaded-table)")
+    # 7. Equal-luminance RED capacitor on dark purple-gray mat (invisible to grayscale, clear in RGB!)
+    det_rgb = srv.AutoSwapDetector()
+    det_rgb.configure(enabled=True, hold_sec=1.0, edge_margin_pct=2.5)
+    mat_bg = np.full((240, 320, 3), [95, 85, 110], dtype=np.uint8)
+    det_rgb.set_background(mat_bg)
+    red_cap = mat_bg.copy()
+    # Luminance of [195, 45, 45] ≈ 89.8 vs mat [95, 85, 110] ≈ 90.8 (Δgray ≈ 1.0!)
+    red_cap[95:145, 130:185] = [195, 45, 45]
+    assert det_rgb.process(red_cap, 0.0) is False
+    assert det_rgb.object_present is True and det_rgb.object_complete is True, (
+        f"RGB detector failed to see equal-luminance red capacitor: bbox={det_rgb.bbox_norm}, fg={det_rgb.fg_ratio}"
+    )
+
+    # 8. Small component (~0.5% area) must still be detected with lowered min_area_ratio=0.003
+    tiny_part = mat_bg.copy()
+    tiny_part[110:128, 150:172] = [30, 120, 220]  # 18x22 / (240x320) ≈ 0.52%
+    assert det_rgb.process(tiny_part, 0.2) is False
+    assert det_rgb.object_present is True and det_rgb.object_complete is True, (
+        f"Detector missed small 0.5% component: fg={det_rgb.fg_ratio}, bbox={det_rgb.bbox_norm}"
+    )
+    print("[PASS] Unit test: AutoSwapDetector (empty/partial/hold-1s/no-dup/swap/shaded-table/red-cap/tiny-part)")
+
+
+def test_white_balance_unit() -> None:
+    import numpy as np
+
+    wb = srv.WhiteBalanceProcessor(enabled=True)
+    # Simulate yellow-cast white table (R & G high, B low)
+    yellow_frame = np.full((120, 160, 3), [190, 180, 125], dtype=np.uint8)
+    gains = wb.calibrate_once(yellow_frame)
+    corrected = wb.apply(yellow_frame, update_gains=False)
+    means = corrected.reshape(-1, 3).mean(axis=0)
+    spread = float(means.max() - means.min())
+    assert spread < 8.0, f"White balance failed to neutralize yellow cast: means={means}, gains={gains}"
+    print(f"[PASS] Unit test: WhiteBalanceProcessor (gains={gains}, corrected_means={[round(float(x),1) for x in means]})")
 
 
 def test_end_to_end_server() -> None:
@@ -448,5 +482,6 @@ if __name__ == "__main__":
     test_resilient_disk_write_unit()
     test_pure_png_fallback_unit()
     test_auto_swap_detector_unit()
+    test_white_balance_unit()
     test_end_to_end_server()
     print("\nALL TESTS PASSED!")

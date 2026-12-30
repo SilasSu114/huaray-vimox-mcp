@@ -555,8 +555,8 @@
           <input id="swapHoldNum" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:74px;">
         </div>
         <div class="row" style="justify-content:space-between;">
-          <span style="color:var(--muted);font-size:12px;">抗阴影阈值（8–100）</span>
-          <input id="swapFgNum" type="number" min="8" max="100" step="2" value="26" style="width:74px;">
+          <span style="color:var(--muted);font-size:12px;">彩色差阈值（10–140）</span>
+          <input id="swapFgNum" type="number" min="10" max="140" step="2" value="38" style="width:74px;">
         </div>
         <label class="row" style="font-size:12px;color:#cbd5e1;cursor:pointer;gap:6px;">
           <input id="swapRequireComplete" type="checkbox" checked onchange="updateSwapOptions()">
@@ -597,6 +597,17 @@
           </div>
           <input id="gainSlider" type="range" min="1.0" max="32.0" step="0.1" value="1.0">
         </div>
+
+        <div class="field" style="margin-top:6px;padding-top:8px;border-top:1px solid var(--border);">
+          <div class="field-top">
+            <span>白平衡（消除泛黄/灰蒙）</span>
+            <span id="wbTag" style="font-size:11px;color:#86efac;">自动保持</span>
+          </div>
+          <div class="row">
+            <button id="btnWbToggle" class="ok mini" style="flex:1" onclick="toggleWb()">自动白平衡：开</button>
+            <button class="mini" style="flex:1" onclick="calibrateWbOnce()" title="对准白纸/空底板锁定白平衡">一键校准白平衡</button>
+          </div>
+        </div>
       </div>
 
       <div class="card">
@@ -621,6 +632,7 @@
 
     let autoRunning = false;
     let swapRunning = false;
+    let wbEnabled = true;
     let streamAttached = false;
     let paramTimer = null;
     let lastHistoryCount = -1;
@@ -733,7 +745,7 @@
       try {
         showErr('');
         const hold_sec = parseFloat(document.getElementById('swapHoldNum').value) || 1.0;
-        const fg_thresh = parseFloat(document.getElementById('swapFgNum').value) || 26;
+        const fg_thresh = parseFloat(document.getElementById('swapFgNum').value) || 38;
         const require_complete = document.getElementById('swapRequireComplete').checked;
         const st = await postJson('/api/auto_swap/config', { enabled: !swapRunning, hold_sec, fg_thresh, require_complete });
         applyStatus(st);
@@ -743,11 +755,48 @@
 
     async function updateSwapOptions() {
       try {
-        const fg_thresh = Math.min(100, Math.max(8, parseFloat(document.getElementById('swapFgNum').value) || 26));
+        const fg_thresh = Math.min(140, Math.max(10, parseFloat(document.getElementById('swapFgNum').value) || 38));
         const require_complete = document.getElementById('swapRequireComplete').checked;
         const st = await postJson('/api/auto_swap/config', { fg_thresh, require_complete });
         applyStatus(st);
       } catch (e) { showErr(e.message); }
+    }
+
+    async function toggleWb() {
+      try {
+        showErr('');
+        const st = await postJson('/api/wb/config', { enabled: !wbEnabled });
+        applyStatus(st, false);
+        showToast(wbEnabled ? '已开启自动白平衡' : '已关闭白平衡');
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function calibrateWbOnce() {
+      try {
+        showErr('');
+        const st = await postJson('/api/wb/config', { calibrate_once: true });
+        applyStatus(st, false);
+        showToast('已按当前画面锁定白平衡');
+      } catch (e) { showErr(e.message); }
+    }
+
+    function renderWb(wb) {
+      if (!wb) return;
+      wbEnabled = !!wb.enabled;
+      const btn = document.getElementById('btnWbToggle');
+      const tag = document.getElementById('wbTag');
+      btn.textContent = wbEnabled ? '自动白平衡：开' : '自动白平衡：关';
+      btn.className = wbEnabled ? 'ok mini' : 'mini';
+      if (!wbEnabled) {
+        tag.textContent = '已关闭';
+        tag.style.color = 'var(--muted)';
+      } else if (wb.locked) {
+        tag.textContent = '已锁定校准';
+        tag.style.color = '#93c5fd';
+      } else {
+        tag.textContent = wb.hw_mode === 'Continuous' ? '硬件+软件保持' : '软件持续保持';
+        tag.style.color = '#86efac';
+      }
     }
 
     async function swapCalibrateBg() {
@@ -792,7 +841,7 @@
         document.getElementById('swapHoldNum').value = Number(sw.hold_sec ?? 1.0).toFixed(1);
       }
       if (document.activeElement?.id !== 'swapFgNum') {
-        document.getElementById('swapFgNum').value = Math.round(sw.fg_thresh ?? 26);
+        document.getElementById('swapFgNum').value = Math.round(sw.fg_thresh ?? 38);
       }
       document.getElementById('swapRequireComplete').checked = sw.require_complete !== false;
       const pct = swapRunning && sw.state === 'stabilizing'
@@ -1068,6 +1117,7 @@
       }
 
       renderAutoSwap(st.auto_swap, st.connected);
+      renderWb(st.white_balance);
       renderInteractive(st.active_interactive || null);
       if (st.last_error) showErr(st.last_error);
     }
