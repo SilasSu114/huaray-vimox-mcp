@@ -63,7 +63,7 @@ except Exception:
     HAS_CV2 = False
 
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 BASE_DIR = Path(__file__).resolve().parent
 UI_PATH = BASE_DIR / "ui.html"
 CAPTURE_DIR = BASE_DIR / "captures"
@@ -584,6 +584,277 @@ class InteractiveCaptureRequest:
         }
 
 
+def _downsample_gray(rgb: np.ndarray, target_w: int = 160) -> np.ndarray:
+    """Fast pure-numpy grayscale downsampling (returns float32 2D array in [0, 255])."""
+    h, w = rgb.shape[:2]
+    step = max(1, int(round(w / float(target_w))))
+    sub = rgb[::step, ::step, :3].astype(np.float32)
+    return 0.299 * sub[:, :, 0] + 0.587 * sub[:, :, 1] + 0.114 * sub[:, :, 2]
+
+
+@dataclass
+class AutoSwapDetector:
+    """Lightweight numpy detector: captures once after item swap once a complete object stays still >= hold_sec.
+
+    States:
+      - idle          : detector disabled
+      - waiting_object: enabled & ready for the first complete object (no previous capture reference yet)
+      - waiting_swap  : already captured an item; waiting until the scene changes or empties
+      - partial       : foreground object detected, but touches frame edge (incomplete) or too large (hand/occlusion)
+      - stabilizing   : complete object inside frame and stationary; counting dwell time toward hold_sec
+    """
+
+    enabled: bool = False
+    hold_sec: float = 1.0
+    change_thresh: float = 10.0
+    motion_thresh: float = 4.0
+    fg_thresh: float = 22.0
+    min_area_ratio: float = 0.015
+    max_area_ratio: float = 0.85
+    edge_margin_pct: float = 4.0
+    cooldown_sec: float = 0.8
+
+    # Runtime state
+    state: str = "idle"
+    status_text: str = "未开启"
+    bg_frame: np.ndarray | None = None
+    prev_gray: np.ndarray | None = None
+    ref_gray: np.ndarray | None = None
+    change_seen: bool = False
+    stable_since: float | None = None
+    last_trigger_ts: float = 0.0
+    trigger_count: int = 0
+    last_capture_id: int | None = None
+
+    # Latest telemetry for UI
+    object_present: bool = False
+    object_complete: bool = False
+    bbox_norm: list[float] | None = None  # [x0, y0, x1, y1] in 0..1
+    fg_ratio: float = 0.0
+    frame_diff: float = 0.0
+    ref_diff: float = 0.0
+    stable_elapsed_sec: float = 0.0
+
+    def configure(
+        self,
+        enabled: bool | None = None,
+        hold_sec: float | None = None,
+        change_thresh: float | None = None,
+        motion_thresh: float | None = None,
+        fg_thresh: float | None = None,
+        edge_margin_pct: float | None = None,
+    ) -> None:
+        if hold_sec is not None:
+            self.hold_sec = round(max(0.3, min(10.0, float(hold_sec))), 2)
+        if change_thresh is not None:
+            self.change_thresh = round(max(2.0, min(60.0, float(change_thresh))), 1)
+        if motion_thresh is not None:
+            self.motion_thresh = round(max(0.5, min(30.0, float(motion_thresh))), 1)
+        if fg_thresh is not None:
+            self.fg_thresh = round(max(5.0, min(100.0, float(fg_thresh))), 1)
+        if edge_margin_pct is not None:
+            self.edge_margin_pct = round(max(0.0, min(15.0, float(edge_margin_pct))), 1)
+        if enabled is not None:
+            new_on = bool(enabled)
+            if new_on and not self.enabled:
+                self.reset_waiting()
+                self.enabled = True
+                self.state = "waiting_object"
+                self.status_text = "等待完整物品进入画面"
+            elif not new_on:
+                self.enabled = False
+                self.stable_since = None
+                self.stable_elapsed_sec = 0.0
+                self.state = "idle"
+                self.status_text = "未开启"
+
+    def set_background(self, rgb: np.ndarray) -> None:
+        self.bg_frame = _downsample_gray(rgb)
+        self.prev_gray = self.bg_frame.copy()
+        self.reset_waiting()
+
+    def clear_background(self) -> None:
+        self.bg_frame = None
+        self.reset_waiting()
+
+    def reset_waiting(self) -> None:
+        self.ref_gray = None
+        self.change_seen = True
+        self.stable_since = None
+        self.stable_elapsed_sec = 0.0
+        if self.enabled:
+            self.state = "waiting_object"
+            self.status_text = "等待完整物品进入画面"
+
+    def _analyze_object(self, gray: np.ndarray) -> tuple[bool, bool, float, list[float] | None, str]:
+        h, w = gray.shape
+        if self.bg_frame is not None and self.bg_frame.shape == gray.shape:
+            diff_bg = np.abs(gray - self.bg_frame)
+        else:
+            # Estimate uniform background from the four border strips when no empty bg frame is calibrated
+            bw = max(2, min(6, w // 20))
+            bh = max(2, min(6, h // 20))
+            border_pixels = np.concatenate(
+                [
+                    gray[:bh, :].ravel(),
+                    gray[-bh:, :].ravel(),
+                    gray[:, :bw].ravel(),
+                    gray[:, -bw:].ravel(),
+                ]
+            )
+            bg_val = float(np.median(border_pixels))
+            diff_bg = np.abs(gray - bg_val)
+
+        fg = diff_bg > self.fg_thresh
+        fg_ratio = float(fg.mean())
+        if fg_ratio < self.min_area_ratio:
+            return False, False, fg_ratio, None, "empty"
+        if fg_ratio > self.max_area_ratio:
+            return True, False, fg_ratio, [0.0, 0.0, 1.0, 1.0], "too_large"
+
+        # Require a small number of foreground pixels per row/col to ignore isolated noise dots
+        min_col_hits = max(2, int(h * 0.015))
+        min_row_hits = max(2, int(w * 0.015))
+        col_hits = np.where(fg.sum(axis=0) >= min_col_hits)[0]
+        row_hits = np.where(fg.sum(axis=1) >= min_row_hits)[0]
+        if col_hits.size == 0 or row_hits.size == 0:
+            return False, False, fg_ratio, None, "empty"
+
+        x0, x1 = int(col_hits[0]), int(col_hits[-1])
+        y0, y1 = int(row_hits[0]), int(row_hits[-1])
+        bbox_norm = [
+            round(x0 / float(max(1, w - 1)), 4),
+            round(y0 / float(max(1, h - 1)), 4),
+            round(x1 / float(max(1, w - 1)), 4),
+            round(y1 / float(max(1, h - 1)), 4),
+        ]
+
+        mx = int(round(w * (self.edge_margin_pct / 100.0)))
+        my = int(round(h * (self.edge_margin_pct / 100.0)))
+        touches_edge = (x0 <= mx) or (x1 >= (w - 1 - mx)) or (y0 <= my) or (y1 >= (h - 1 - my))
+        if touches_edge:
+            return True, False, fg_ratio, bbox_norm, "touches_edge"
+        return True, True, fg_ratio, bbox_norm, "complete"
+
+    def process(self, rgb: np.ndarray, now_mono: float) -> bool:
+        """Process one preview RGB frame. Returns True exactly when auto-swap capture should fire."""
+        gray = _downsample_gray(rgb)
+        if self.prev_gray is None or self.prev_gray.shape != gray.shape:
+            self.frame_diff = 0.0
+        else:
+            self.frame_diff = float(np.mean(np.abs(gray - self.prev_gray)))
+        self.prev_gray = gray
+
+        present, complete, fg_ratio, bbox, obj_reason = self._analyze_object(gray)
+        self.object_present = present
+        self.object_complete = complete
+        self.fg_ratio = round(fg_ratio, 4)
+        self.bbox_norm = bbox
+
+        if self.ref_gray is not None and self.ref_gray.shape == gray.shape:
+            self.ref_diff = float(np.mean(np.abs(gray - self.ref_gray)))
+        else:
+            self.ref_diff = 0.0
+
+        if not self.enabled:
+            self.state = "idle"
+            self.status_text = "未开启"
+            self.stable_since = None
+            self.stable_elapsed_sec = 0.0
+            return False
+
+        # Cooldown immediately after a capture
+        if self.last_trigger_ts > 0 and (now_mono - self.last_trigger_ts) < self.cooldown_sec:
+            self.stable_since = None
+            self.stable_elapsed_sec = 0.0
+            self.state = "waiting_swap"
+            self.status_text = f"已抓拍 #{self.last_capture_id or ''}，冷却中..."
+            return False
+
+        # After capturing an item, require an actual swap (significant scene change or object removed)
+        if self.ref_gray is not None and not self.change_seen:
+            if (not present) or (self.ref_diff >= self.change_thresh):
+                self.change_seen = True
+            else:
+                self.stable_since = None
+                self.stable_elapsed_sec = 0.0
+                self.state = "waiting_swap"
+                self.status_text = "已抓拍当前物品，等待更换下一件"
+                return False
+
+        if not present:
+            self.stable_since = None
+            self.stable_elapsed_sec = 0.0
+            self.state = "waiting_object"
+            self.status_text = "未检测到物品，等待放入"
+            return False
+
+        if not complete:
+            self.stable_since = None
+            self.stable_elapsed_sec = 0.0
+            self.state = "partial"
+            if obj_reason == "too_large":
+                self.status_text = "画面被大面积遮挡（如手部进入）"
+            else:
+                self.status_text = "物品靠边未完整入镜，请居中"
+            return False
+
+        # Complete object is inside the frame — check if stationary
+        if self.frame_diff > self.motion_thresh:
+            self.stable_since = None
+            self.stable_elapsed_sec = 0.0
+            self.state = "stabilizing"
+            self.status_text = "物品移动中，等待放稳..."
+            return False
+
+        if self.stable_since is None:
+            self.stable_since = now_mono
+        elapsed = max(0.0, now_mono - self.stable_since)
+        self.stable_elapsed_sec = round(elapsed, 2)
+        self.state = "stabilizing"
+        self.status_text = f"完整物品已静止 {elapsed:.1f} / {self.hold_sec:.1f}s"
+
+        if elapsed >= self.hold_sec:
+            # Fire! Lock reference to avoid re-capturing the exact same stationary item.
+            self.ref_gray = gray.copy()
+            self.change_seen = False
+            self.stable_since = None
+            self.stable_elapsed_sec = 0.0
+            self.last_trigger_ts = now_mono
+            self.trigger_count += 1
+            self.state = "waiting_swap"
+            self.status_text = "已触发自动抓拍，等待更换下一件"
+            return True
+
+        return False
+
+    def mark_captured(self, frame_id: int) -> None:
+        self.last_capture_id = frame_id
+        self.status_text = f"已自动抓拍 #{frame_id}，等待更换下一件"
+
+    def to_status(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "state": self.state,
+            "status_text": self.status_text,
+            "hold_sec": self.hold_sec,
+            "change_thresh": self.change_thresh,
+            "motion_thresh": self.motion_thresh,
+            "fg_thresh": self.fg_thresh,
+            "edge_margin_pct": self.edge_margin_pct,
+            "has_bg_ref": self.bg_frame is not None,
+            "object_present": self.object_present,
+            "object_complete": self.object_complete,
+            "bbox": self.bbox_norm,
+            "fg_ratio": self.fg_ratio,
+            "frame_diff": round(self.frame_diff, 2),
+            "ref_diff": round(self.ref_diff, 2),
+            "stable_elapsed_sec": self.stable_elapsed_sec,
+            "trigger_count": self.trigger_count,
+            "last_capture_id": self.last_capture_id,
+        }
+
+
 # =============================================================================
 # Core Camera & Interactive Capture Service
 # =============================================================================
@@ -632,6 +903,9 @@ class CameraService:
 
         self._capture_seq = 0
         self._history: collections.deque[CapturedFrame] = collections.deque(maxlen=MAX_HISTORY)
+
+        # Auto-capture on item swap once a complete object stays stationary >= hold_sec
+        self._auto_swap = AutoSwapDetector()
 
         # Interactive popup capture state
         self._last_ui_heartbeat = 0.0
@@ -852,6 +1126,40 @@ class CameraService:
                 self._auto_capture = bool(auto_capture)
                 if self._auto_capture:
                     self._last_auto_ts = 0.0
+            return self.status()
+
+    def configure_auto_swap(
+        self,
+        enabled: bool | None = None,
+        hold_sec: float | None = None,
+        change_thresh: float | None = None,
+        motion_thresh: float | None = None,
+        fg_thresh: float | None = None,
+        edge_margin_pct: float | None = None,
+        calibrate_bg: bool = False,
+        clear_bg: bool = False,
+        reset: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if enabled and not self._connected:
+                raise RuntimeError("相机尚未连接，请先连接相机后再开启换件自动抓拍。")
+            if calibrate_bg:
+                if not self._connected or self._camera is None:
+                    raise RuntimeError("相机尚未连接，无法采集背景基准。")
+                rgb = self._grab_rgb_locked()
+                self._auto_swap.set_background(rgb)
+            if clear_bg:
+                self._auto_swap.clear_background()
+            if reset:
+                self._auto_swap.reset_waiting()
+            self._auto_swap.configure(
+                enabled=enabled,
+                hold_sec=hold_sec,
+                change_thresh=change_thresh,
+                motion_thresh=motion_thresh,
+                fg_thresh=fg_thresh,
+                edge_margin_pct=edge_margin_pct,
+            )
             return self.status()
 
     def _grab_rgb_locked(self) -> np.ndarray:
@@ -1177,6 +1485,7 @@ class CameraService:
                 "gain": self._gain,
                 "gain_range": [self._gain_range[0], self._gain_range[1]],
                 "auto_capture": self._auto_capture,
+                "auto_swap": self._auto_swap.to_status(),
                 "interval_sec": self._interval_sec,
                 "interval_range": [INTERVAL_MIN_SEC, INTERVAL_MAX_SEC],
                 "preview_fps": round(self._preview_fps, 1),
@@ -1216,12 +1525,18 @@ class CameraService:
                             fps_frames = 0
                             last_fps_ts = now_mono
 
+                        warn_msg: str | None = None
                         if self._auto_capture and (now_mono - self._last_auto_ts >= self._interval_sec):
                             frame = self._save_captured_frame_locked(rgb, reason="interval")
                             self._last_auto_ts = now_mono
-                            self._last_error = frame.save_warning
-                        else:
-                            self._last_error = None
+                            warn_msg = frame.save_warning
+
+                        if self._auto_swap.enabled and self._auto_swap.process(rgb, now_mono):
+                            swap_frame = self._save_captured_frame_locked(rgb, reason="auto_swap")
+                            self._auto_swap.mark_captured(swap_frame.frame_id)
+                            warn_msg = swap_frame.save_warning or warn_msg
+
+                        self._last_error = warn_msg
                     except Exception as exc:
                         self._last_error = f"采图异常：{exc}"
             elapsed = time.monotonic() - t0
@@ -1317,6 +1632,23 @@ MCP_TOOLS = [
             "properties": {
                 "action": {"type": "string", "enum": ["start", "stop", "snap"]},
                 "interval_sec": {"type": "number", "minimum": INTERVAL_MIN_SEC, "maximum": INTERVAL_MAX_SEC, "description": "固定抓拍间隔（秒），范围 0.5-60"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "auto_swap_control",
+        "description": "控制“换件完整静止自动抓拍”：每次更换物品后，当完整物品进入镜头并静止超过 hold_sec（默认 1.0 秒）自动截取 1 张图，同一件保持不动不重复拍；支持空背景基准校准。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["start", "stop", "calibrate_bg", "clear_bg", "reset", "status"]},
+                "hold_sec": {"type": "number", "minimum": 0.3, "maximum": 10.0, "default": 1.0, "description": "完整物品静止等待秒数（默认 1.0 秒）"},
+                "change_thresh": {"type": "number", "minimum": 2, "maximum": 60, "description": "换件变化灵敏度（越小越灵敏，默认 10）"},
+                "motion_thresh": {"type": "number", "minimum": 0.5, "maximum": 30, "description": "静止判定阈值（默认 4）"},
+                "fg_thresh": {"type": "number", "minimum": 5, "maximum": 100, "description": "前景与背景色差阈值（默认 22）"},
+                "edge_margin_pct": {"type": "number", "minimum": 0, "maximum": 15, "description": "完整入镜安全边距百分比（默认 4.0%）"},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -1543,6 +1875,34 @@ class McpDispatcher:
             if action == "stop":
                 st = self.cam.configure_capture(auto_capture=False, interval_sec=args.get("interval_sec"))
                 return [{"type": "text", "text": "已暂停固定间隔连续抓拍：\n" + json.dumps(st, ensure_ascii=False, indent=2)}]
+            raise ValueError(f"不支持的 action：{action}")
+
+        if name == "auto_swap_control":
+            action = args.get("action")
+            if action == "status":
+                return [{"type": "text", "text": json.dumps(self.cam.status()["auto_swap"], ensure_ascii=False, indent=2)}]
+            if action == "start":
+                st = self.cam.configure_auto_swap(
+                    enabled=True,
+                    hold_sec=args.get("hold_sec"),
+                    change_thresh=args.get("change_thresh"),
+                    motion_thresh=args.get("motion_thresh"),
+                    fg_thresh=args.get("fg_thresh"),
+                    edge_margin_pct=args.get("edge_margin_pct"),
+                )
+                return [{"type": "text", "text": "已开启换件完整静止自动抓拍：\n" + json.dumps(st["auto_swap"], ensure_ascii=False, indent=2)}]
+            if action == "stop":
+                st = self.cam.configure_auto_swap(enabled=False)
+                return [{"type": "text", "text": "已停止换件自动抓拍：\n" + json.dumps(st["auto_swap"], ensure_ascii=False, indent=2)}]
+            if action == "calibrate_bg":
+                st = self.cam.configure_auto_swap(calibrate_bg=True)
+                return [{"type": "text", "text": "已记录当前画面为空背景基准：\n" + json.dumps(st["auto_swap"], ensure_ascii=False, indent=2)}]
+            if action == "clear_bg":
+                st = self.cam.configure_auto_swap(clear_bg=True)
+                return [{"type": "text", "text": "已清除背景基准（恢复边框中值自动估计）：\n" + json.dumps(st["auto_swap"], ensure_ascii=False, indent=2)}]
+            if action == "reset":
+                st = self.cam.configure_auto_swap(reset=True)
+                return [{"type": "text", "text": "已重置换件状态，正在等待下一个完整物品：\n" + json.dumps(st["auto_swap"], ensure_ascii=False, indent=2)}]
             raise ValueError(f"不支持的 action：{action}")
 
         if name == "get_latest_frame":
@@ -1793,6 +2153,21 @@ def make_handler(cam: CameraService, mcp: McpDispatcher):
                     self._send_json(
                         HTTPStatus.OK,
                         cam.configure_capture(auto_capture=body.get("auto_capture"), interval_sec=body.get("interval_sec")),
+                    )
+                elif path == "/api/auto_swap/config":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        cam.configure_auto_swap(
+                            enabled=body.get("enabled"),
+                            hold_sec=body.get("hold_sec"),
+                            change_thresh=body.get("change_thresh"),
+                            motion_thresh=body.get("motion_thresh"),
+                            fg_thresh=body.get("fg_thresh"),
+                            edge_margin_pct=body.get("edge_margin_pct"),
+                            calibrate_bg=bool(body.get("calibrate_bg", False)),
+                            clear_bg=bool(body.get("clear_bg", False)),
+                            reset=bool(body.get("reset", False)),
+                        ),
                     )
                 elif path == "/api/capture/snap":
                     item = cam.snap_now(reason="manual")

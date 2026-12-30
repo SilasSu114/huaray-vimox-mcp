@@ -89,6 +89,71 @@ def test_pure_png_fallback_unit() -> None:
     print("[PASS] Unit test: pure-Python PNG fallback")
 
 
+def test_auto_swap_detector_unit() -> None:
+    """Verify auto-swap captures once when a complete object stays still >=1s, ignores edge-clipped & stationary duplicates, and re-arms on swap."""
+    import numpy as np
+
+    def make_scene(box: tuple[int, int, int, int] | None, bg: int = 35, fg: int = 210) -> np.ndarray:
+        arr = np.full((240, 320, 3), bg, dtype=np.uint8)
+        if box is not None:
+            x0, y0, x1, y1 = box
+            arr[y0:y1, x0:x1] = fg
+        return arr
+
+    det = srv.AutoSwapDetector()
+    det.configure(enabled=True, hold_sec=1.0, edge_margin_pct=4.0)
+    t = 0.0
+
+    # 1. Empty background for 2 seconds -> must NOT capture
+    empty = make_scene(None)
+    for _ in range(10):
+        t += 0.2
+        assert det.process(empty, t) is False
+    assert det.state == "waiting_object"
+
+    # 2. Edge-clipped (incomplete) object touching left border for 1.6s -> must NOT capture
+    partial = make_scene((0, 70, 120, 170))
+    for _ in range(8):
+        t += 0.2
+        assert det.process(partial, t) is False
+    assert det.state == "partial"
+
+    # 3. Complete centered Item A enters and stays stationary
+    item_a = make_scene((95, 65, 225, 175))
+    t += 0.2
+    assert det.process(item_a, t) is False  # first frame starts dwell timer (0.0s)
+    fired = False
+    for _ in range(6):
+        t += 0.2
+        if det.process(item_a, t):
+            fired = True
+            break
+    assert fired is True, "Complete stationary Item A should trigger auto-swap capture after 1.0s"
+    assert det.trigger_count == 1
+
+    # 4. Item A stays stationary for 2.4 more seconds -> must NOT re-trigger
+    for _ in range(12):
+        t += 0.2
+        assert det.process(item_a, t) is False, "Stationary same item must not re-capture"
+    assert det.trigger_count == 1
+
+    # 5. Swap: remove Item A briefly, then place complete Item B centered
+    t += 0.2
+    assert det.process(empty, t) is False
+    item_b = make_scene((80, 50, 240, 190), fg=175)
+    t += 0.2
+    assert det.process(item_b, t) is False
+    fired_b = False
+    for _ in range(7):
+        t += 0.2
+        if det.process(item_b, t):
+            fired_b = True
+            break
+    assert fired_b is True, "Swapped Item B should trigger second auto-swap capture after 1.0s"
+    assert det.trigger_count == 2
+    print("[PASS] Unit test: AutoSwapDetector (empty/partial/hold-1s/no-dup/swap)")
+
+
 def test_end_to_end_server() -> None:
     proc = subprocess.Popen(
         [
@@ -144,6 +209,7 @@ def test_end_to_end_server() -> None:
             "capture_interactive",
             "capture_interactive_poll",
             "capture_control",
+            "auto_swap_control",
             "get_latest_frame",
             "wait_next_capture",
             "get_recent_frames",
@@ -333,6 +399,22 @@ def test_end_to_end_server() -> None:
         assert sum(1 for c in rec_resp["result"]["content"] if c["type"] == "image") == 3
         print("[PASS] get_recent_frames (3 frames)")
 
+        # 9. auto_swap_control MCP tool
+        _, sw_start, _ = http_post_json(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "auto_swap_control", "arguments": {"action": "start", "hold_sec": 1.0}}},
+            mcp_hdr,
+        )
+        assert sw_start["result"]["isError"] is False
+        assert "enabled" in sw_start["result"]["content"][0]["text"]
+        _, sw_stop, _ = http_post_json(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "auto_swap_control", "arguments": {"action": "stop"}}},
+            mcp_hdr,
+        )
+        assert sw_stop["result"]["isError"] is False
+        print("[PASS] auto_swap_control MCP start/stop")
+
     finally:
         proc.terminate()
         try:
@@ -344,5 +426,6 @@ def test_end_to_end_server() -> None:
 if __name__ == "__main__":
     test_resilient_disk_write_unit()
     test_pure_png_fallback_unit()
+    test_auto_swap_detector_unit()
     test_end_to_end_server()
     print("\nALL TESTS PASSED!")

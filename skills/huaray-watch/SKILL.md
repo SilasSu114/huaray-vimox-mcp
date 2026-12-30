@@ -17,7 +17,10 @@ description: 开启固定间隔连续抓拍，持续获取工业相机动态画�
 
 1. 先调用 `camera_status` 确认相机已连接；若未连接，调用 `camera_connect` 连接真实相机（不要擅自切仿真；仅用户明确说明测试仿真或 USB 摄像头时才传对应 `backend`）。
 2. 如果用户希望先预览并由自己决定连拍节奏和张数（例如“让我先看看画面再连拍”），改用 `capture_interactive(default_mode="interval", default_count=3, default_interval_sec=2.0)`，等待用户确认并按 `capture_interactive_poll` 接住所有帧后统一分析。
-3. 否则进入全自动固定间隔连续监测：
+3. 如果用户要求**“每次换件自动拍 / 完整物品出现超过 1 秒自动截图”**：
+   - 先调用 `auto_swap_control(action="start", hold_sec=1.0)`（如台面纹理复杂，可引导用户先清空台面并调 `calibrate_bg`）；
+   - 再循环调用 `wait_next_capture(after_frame_id=..., timeout_sec=45)` 接住每一次换件后自动截取的图像并逐件识别。
+4. 否则进入全自动固定间隔连续监测：
    - 调用 `capture_control`，设置 `action="start"`，`interval_sec` 按用户指定秒数（默认 `2.0` 秒）。
    - 按用户指定轮次（未指定默认连续识别 `3` 帧）：
      - 第 1 帧调用 `get_latest_frame` 获取最新画面；

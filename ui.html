@@ -210,6 +210,66 @@
       object-fit: contain;
       display: none;
     }
+    .viewport-stage {
+      position: relative;
+      display: inline-flex;
+      max-width: 100%;
+      max-height: 100%;
+      align-items: center;
+      justify-content: center;
+    }
+    .bbox-overlay {
+      position: absolute;
+      border: 2px solid #22c55e;
+      border-radius: 4px;
+      pointer-events: none;
+      display: none;
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), inset 0 0 10px rgba(34, 197, 94, 0.12);
+    }
+    .bbox-overlay.partial {
+      border-color: #f59e0b;
+      border-style: dashed;
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+    }
+    .bbox-tag {
+      position: absolute;
+      top: -20px;
+      left: -2px;
+      background: rgba(15, 19, 25, 0.86);
+      color: #dcfce7;
+      border: 1px solid #22c55e;
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 3px;
+      white-space: nowrap;
+      font-family: Consolas, monospace;
+    }
+    .bbox-overlay.partial .bbox-tag {
+      color: #fef3c7;
+      border-color: #f59e0b;
+    }
+    .swap-status {
+      font-size: 12px;
+      color: #cbd5e1;
+      background: #10151d;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 8px;
+      line-height: 1.45;
+    }
+    .swap-bar-track {
+      height: 6px;
+      background: #0f1319;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .swap-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #3b82f6, #22c55e);
+      transition: width 0.18s linear;
+    }
     .viewport .empty {
       color: var(--muted);
       text-align: center;
@@ -430,7 +490,10 @@
           <span>增益: <b id="hudGain">1.0</b></span>
           <span>抓拍: <b id="hudAuto">暂停</b></span>
         </div>
-        <img id="liveImg" alt="相机实时画面">
+        <div class="viewport-stage">
+          <img id="liveImg" alt="相机实时画面">
+          <div id="bboxOverlay" class="bbox-overlay"><span id="bboxTag" class="bbox-tag"></span></div>
+        </div>
         <div id="emptyHint" class="empty">
           尚未显示画面<br>
           请在右侧选择相机源并点击「连接相机」（连华睿真机前请先关闭 MV Viewer）
@@ -484,7 +547,25 @@
       </div>
 
       <div class="card">
-        <h3><span>3. 曝光与增益调节</span><span style="font-size:11px;color:var(--muted)">实时生效</span></h3>
+        <h3><span>3. 换件完整静止自动拍</span><span id="swapTag" style="font-size:11px;color:var(--muted)">已停止</span></h3>
+        <div class="swap-status" id="swapStatus">未开启：开启后每次更换物品，完整入镜并静止超过设定秒数自动抓拍 1 张。</div>
+        <div class="swap-bar-track"><div id="swapBarFill" class="swap-bar-fill"></div></div>
+        <div class="row" style="justify-content:space-between;">
+          <span style="color:var(--muted);font-size:12px;">静止等待（秒）</span>
+          <input id="swapHoldNum" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:74px;">
+        </div>
+        <div class="row">
+          <button id="btnSwap" class="ok" style="flex:1" onclick="toggleAutoSwap()">开启换件自动拍</button>
+          <button class="mini" onclick="swapReset()" title="重新等待下一个完整物品">重置</button>
+        </div>
+        <div class="row">
+          <button class="mini" style="flex:1" onclick="swapCalibrateBg()">设为当前空背景</button>
+          <button class="mini" style="flex:1" onclick="swapClearBg()" id="btnClearBg" disabled>清除背景基准</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span>4. 曝光与增益调节</span><span style="font-size:11px;color:var(--muted)">实时生效</span></h3>
         <div class="field">
           <div class="field-top">
             <span id="expLabel">曝光时间（16 – 1,000,000 us）</span>
@@ -511,7 +592,7 @@
       </div>
 
       <div class="card">
-        <h3><span>4. ViMo X 接入提示</span></h3>
+        <h3><span>5. ViMo X 接入提示</span></h3>
         <div class="kv">
           1. 打开 ViMo X → <b>设置 → MCP → 添加服务器</b><br>
           2. 名称填 <b>huaray-camera</b>，URL 粘贴顶部地址，<b>Token 留空</b><br>
@@ -531,6 +612,7 @@
     mcpUrlEl.textContent = `${location.origin}/mcp`;
 
     let autoRunning = false;
+    let swapRunning = false;
     let streamAttached = false;
     let paramTimer = null;
     let lastHistoryCount = -1;
@@ -637,6 +719,85 @@
         const st = await postJson('/api/capture/config', { auto_capture: !autoRunning, interval_sec: interval });
         applyStatus(st);
       } catch (e) { showErr(e.message); }
+    }
+
+    async function toggleAutoSwap() {
+      try {
+        showErr('');
+        const hold_sec = parseFloat(document.getElementById('swapHoldNum').value) || 1.0;
+        const st = await postJson('/api/auto_swap/config', { enabled: !swapRunning, hold_sec });
+        applyStatus(st);
+        showToast(swapRunning ? '已开启换件完整静止自动抓拍' : '已停止换件自动抓拍');
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function swapCalibrateBg() {
+      try {
+        showErr('');
+        const st = await postJson('/api/auto_swap/config', { calibrate_bg: true });
+        applyStatus(st);
+        showToast('已记录当前画面为空背景基准');
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function swapClearBg() {
+      try {
+        showErr('');
+        const st = await postJson('/api/auto_swap/config', { clear_bg: true });
+        applyStatus(st);
+        showToast('已清除背景基准');
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function swapReset() {
+      try {
+        showErr('');
+        const st = await postJson('/api/auto_swap/config', { reset: true });
+        applyStatus(st);
+        showToast('已重置换件等待状态');
+      } catch (e) { showErr(e.message); }
+    }
+
+    function renderAutoSwap(sw, connected) {
+      if (!sw) return;
+      swapRunning = !!sw.enabled;
+      const btn = document.getElementById('btnSwap');
+      btn.textContent = swapRunning ? '停止换件自动拍' : '开启换件自动拍';
+      btn.className = swapRunning ? 'danger' : 'ok';
+      document.getElementById('swapTag').textContent = swapRunning
+        ? `已触发 ${sw.trigger_count ?? 0} 次`
+        : '已停止';
+      document.getElementById('swapStatus').textContent = sw.status_text || '未开启';
+      document.getElementById('btnClearBg').disabled = !sw.has_bg_ref;
+      if (document.activeElement?.id !== 'swapHoldNum') {
+        document.getElementById('swapHoldNum').value = Number(sw.hold_sec ?? 1.0).toFixed(1);
+      }
+      const pct = swapRunning && sw.state === 'stabilizing'
+        ? Math.min(100, Math.round(((sw.stable_elapsed_sec || 0) / Math.max(0.1, sw.hold_sec || 1.0)) * 100))
+        : 0;
+      document.getElementById('swapBarFill').style.width = `${pct}%`;
+
+      // Draw object completeness bounding box over the live image
+      const box = document.getElementById('bboxOverlay');
+      const tag = document.getElementById('bboxTag');
+      if (connected && swapRunning && Array.isArray(sw.bbox) && sw.bbox.length === 4 && sw.object_present) {
+        const [x0, y0, x1, y1] = sw.bbox;
+        box.style.left = `${(x0 * 100).toFixed(2)}%`;
+        box.style.top = `${(y0 * 100).toFixed(2)}%`;
+        box.style.width = `${Math.max(1, (x1 - x0) * 100).toFixed(2)}%`;
+        box.style.height = `${Math.max(1, (y1 - y0) * 100).toFixed(2)}%`;
+        box.classList.toggle('partial', !sw.object_complete);
+        if (!sw.object_complete) {
+          tag.textContent = '未完整入镜';
+        } else if (sw.state === 'stabilizing') {
+          tag.textContent = `完整静止 ${(sw.stable_elapsed_sec || 0).toFixed(1)}/${Number(sw.hold_sec || 1).toFixed(1)}s`;
+        } else {
+          tag.textContent = '已抓拍 · 待换件';
+        }
+        box.style.display = 'block';
+      } else {
+        box.style.display = 'none';
+      }
     }
 
     async function snapNow() {
@@ -801,6 +962,11 @@
       document.getElementById('intervalSlider').value = Math.min(30, Math.max(0.5, Number(e.target.value) || 2));
       postJson('/api/capture/config', { interval_sec: parseFloat(e.target.value) }).catch(() => {});
     });
+    document.getElementById('swapHoldNum').addEventListener('change', e => {
+      const val = Math.min(10, Math.max(0.3, Number(e.target.value) || 1.0));
+      e.target.value = val.toFixed(1);
+      postJson('/api/auto_swap/config', { hold_sec: val }).catch(() => {});
+    });
 
     function applyStatus(st, syncInputs = true) {
       if (!backendInitialized && st.backend) {
@@ -875,6 +1041,7 @@
         empty.style.display = 'block';
       }
 
+      renderAutoSwap(st.auto_swap, st.connected);
       renderInteractive(st.active_interactive || null);
       if (st.last_error) showErr(st.last_error);
     }
