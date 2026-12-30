@@ -52,13 +52,17 @@
     .layout {
       flex: 1;
       display: grid;
-      grid-template-columns: 1fr 340px;
+      grid-template-columns: minmax(0, 1fr) 340px;
       min-height: 0;
+      min-width: 0;
+      overflow: hidden;
     }
     .stage {
       display: flex;
       flex-direction: column;
       min-height: 0;
+      min-width: 0;
+      overflow: hidden;
       background: #090c10;
     }
 
@@ -203,6 +207,7 @@
       justify-content: center;
       overflow: hidden;
       min-height: 0;
+      min-width: 0;
     }
     .viewport img {
       max-width: 100%;
@@ -314,6 +319,8 @@
       flex-direction: column;
       gap: 6px;
       flex-shrink: 0;
+      min-width: 0;
+      overflow: hidden;
     }
     .strip-head {
       display: flex;
@@ -325,8 +332,10 @@
       display: flex;
       gap: 8px;
       overflow-x: auto;
+      overflow-y: hidden;
       padding-bottom: 4px;
       flex: 1;
+      min-width: 0;
       align-items: center;
     }
     .thumb {
@@ -353,6 +362,8 @@
       border-left: 1px solid var(--border);
       padding: 12px;
       overflow-y: auto;
+      overflow-x: hidden;
+      min-width: 0;
       display: flex;
       flex-direction: column;
       gap: 11px;
@@ -432,6 +443,7 @@
     <div class="brand">
       <span id="statusDot" class="dot"></span>
       <span>华睿工业相机工作台</span>
+      <span id="verBadge" style="color:#93c5fd;font-family:Consolas,monospace;font-size:11px;background:#1e2633;border:1px solid #2c3748;padding:1px 6px;border-radius:4px;">v1.2.2</span>
       <span id="devBadge" style="color:var(--muted);font-weight:400;font-size:12px;">未连接</span>
     </div>
     <div class="mcp-pill">
@@ -547,24 +559,36 @@
       </div>
 
       <div class="card">
-        <h3><span>3. 换件完整静止自动拍</span><span id="swapTag" style="font-size:11px;color:var(--muted)">已停止</span></h3>
-        <div class="swap-status" id="swapStatus">未开启：开启后每次更换物品，完整入镜并静止超过设定秒数自动抓拍 1 张。</div>
+        <h3><span>3. 换件自动截屏</span><span id="swapTag" style="font-size:11px;color:var(--muted)">已停止</span></h3>
+        <div class="swap-status" id="swapStatus">未开启：开启后每次画面变动并静止满设定秒数自动截屏，不挑零件大小与颜色。</div>
+        <div id="swapDiag" style="font-size:11px;color:var(--muted);font-family:Consolas,monospace;line-height:1.4;">模式：变动静止即拍 ｜ 背景：未校准</div>
         <div class="swap-bar-track"><div id="swapBarFill" class="swap-bar-fill"></div></div>
+        <div class="row" style="justify-content:space-between;">
+          <span style="color:var(--muted);font-size:12px;">触发模式</span>
+          <select id="swapModeSelect" onchange="updateSwapOptions()" style="width:170px;">
+            <option value="motion">变动静止即拍（推荐）</option>
+            <option value="strict">严格完整入镜框选</option>
+          </select>
+        </div>
         <div class="row" style="justify-content:space-between;">
           <span style="color:var(--muted);font-size:12px;">静止等待（秒）</span>
           <input id="swapHoldNum" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:74px;">
         </div>
         <div class="row" style="justify-content:space-between;">
-          <span style="color:var(--muted);font-size:12px;">彩色差阈值（10–140）</span>
-          <input id="swapFgNum" type="number" min="10" max="140" step="2" value="38" style="width:74px;">
+          <span style="color:var(--muted);font-size:12px;">检测阈值（10–140）</span>
+          <input id="swapFgNum" type="number" min="10" max="140" step="2" value="24" style="width:74px;">
         </div>
-        <label class="row" style="font-size:12px;color:#cbd5e1;cursor:pointer;gap:6px;">
+        <label id="swapSkipEmptyRow" class="row" style="font-size:12px;color:#cbd5e1;cursor:pointer;gap:6px;">
+          <input id="swapSkipEmpty" type="checkbox" checked onchange="updateSwapOptions()">
+          <span>已设空背景时自动跳过空台面</span>
+        </label>
+        <label id="swapCompleteRow" class="row" style="font-size:12px;color:#cbd5e1;cursor:pointer;gap:6px;display:none;">
           <input id="swapRequireComplete" type="checkbox" checked onchange="updateSwapOptions()">
           <span>防切边（要求完整入镜才触发）</span>
         </label>
         <div class="row">
           <button id="btnSwap" class="ok" style="flex:1" onclick="toggleAutoSwap()">开启换件自动拍</button>
-          <button class="mini" onclick="swapReset()" title="重新等待下一个完整物品">重置</button>
+          <button class="mini" onclick="swapReset()" title="重新等待下一次换件">重置</button>
         </div>
         <div class="row">
           <button class="mini" style="flex:1" onclick="swapCalibrateBg()">设为当前空背景</button>
@@ -600,12 +624,15 @@
 
         <div class="field" style="margin-top:6px;padding-top:8px;border-top:1px solid var(--border);">
           <div class="field-top">
-            <span>白平衡（消除泛黄/灰蒙）</span>
-            <span id="wbTag" style="font-size:11px;color:#86efac;">自动保持</span>
+            <span>白平衡与通透度（对齐 MV Viewer）</span>
+            <span id="wbTag" style="font-size:11px;color:#86efac;">硬件连续白平衡</span>
           </div>
           <div class="row">
-            <button id="btnWbToggle" class="ok mini" style="flex:1" onclick="toggleWb()">自动白平衡：开</button>
-            <button class="mini" style="flex:1" onclick="calibrateWbOnce()" title="对准白纸/空底板锁定白平衡">一键校准白平衡</button>
+            <button id="btnWbToggle" class="ok mini" style="flex:1" onclick="toggleWb()">连续白平衡：开</button>
+            <button class="mini" style="flex:1" onclick="calibrateWbOnce()" title="调用相机单次白平衡（同 MV Viewer Once）">单次白平衡</button>
+          </div>
+          <div class="row">
+            <button id="btnDehaze" class="ok mini" style="flex:1" onclick="toggleDehaze()">去灰通透：开</button>
           </div>
         </div>
       </div>
@@ -633,6 +660,7 @@
     let autoRunning = false;
     let swapRunning = false;
     let wbEnabled = true;
+    let dehazeEnabled = true;
     let streamAttached = false;
     let paramTimer = null;
     let lastHistoryCount = -1;
@@ -744,20 +772,31 @@
     async function toggleAutoSwap() {
       try {
         showErr('');
+        const mode = document.getElementById('swapModeSelect').value || 'motion';
         const hold_sec = parseFloat(document.getElementById('swapHoldNum').value) || 1.0;
-        const fg_thresh = parseFloat(document.getElementById('swapFgNum').value) || 38;
+        const fg_thresh = parseFloat(document.getElementById('swapFgNum').value) || 24;
+        const skip_empty = document.getElementById('swapSkipEmpty').checked;
         const require_complete = document.getElementById('swapRequireComplete').checked;
-        const st = await postJson('/api/auto_swap/config', { enabled: !swapRunning, hold_sec, fg_thresh, require_complete });
+        const st = await postJson('/api/auto_swap/config', {
+          enabled: !swapRunning,
+          mode,
+          hold_sec,
+          fg_thresh,
+          skip_empty,
+          require_complete
+        });
         applyStatus(st);
-        showToast(swapRunning ? '已开启换件完整静止自动抓拍' : '已停止换件自动抓拍');
+        showToast(swapRunning ? '已开启换件自动截屏' : '已停止换件自动截屏');
       } catch (e) { showErr(e.message); }
     }
 
     async function updateSwapOptions() {
       try {
-        const fg_thresh = Math.min(140, Math.max(10, parseFloat(document.getElementById('swapFgNum').value) || 38));
+        const mode = document.getElementById('swapModeSelect').value || 'motion';
+        const fg_thresh = Math.min(140, Math.max(10, parseFloat(document.getElementById('swapFgNum').value) || 24));
+        const skip_empty = document.getElementById('swapSkipEmpty').checked;
         const require_complete = document.getElementById('swapRequireComplete').checked;
-        const st = await postJson('/api/auto_swap/config', { fg_thresh, require_complete });
+        const st = await postJson('/api/auto_swap/config', { mode, fg_thresh, skip_empty, require_complete });
         applyStatus(st);
       } catch (e) { showErr(e.message); }
     }
@@ -767,7 +806,16 @@
         showErr('');
         const st = await postJson('/api/wb/config', { enabled: !wbEnabled });
         applyStatus(st, false);
-        showToast(wbEnabled ? '已开启自动白平衡' : '已关闭白平衡');
+        showToast(wbEnabled ? '已开启连续白平衡' : '已关闭白平衡');
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function toggleDehaze() {
+      try {
+        showErr('');
+        const st = await postJson('/api/wb/config', { dehaze: !dehazeEnabled });
+        applyStatus(st, false);
+        showToast(dehazeEnabled ? '已开启去灰通透' : '已关闭去灰通透（原始亮度）');
       } catch (e) { showErr(e.message); }
     }
 
@@ -776,26 +824,36 @@
         showErr('');
         const st = await postJson('/api/wb/config', { calibrate_once: true });
         applyStatus(st, false);
-        showToast('已按当前画面锁定白平衡');
+        showToast('已完成单次白平衡校准');
       } catch (e) { showErr(e.message); }
     }
 
     function renderWb(wb) {
       if (!wb) return;
       wbEnabled = !!wb.enabled;
+      dehazeEnabled = wb.dehaze !== false;
       const btn = document.getElementById('btnWbToggle');
+      const btnDehaze = document.getElementById('btnDehaze');
       const tag = document.getElementById('wbTag');
-      btn.textContent = wbEnabled ? '自动白平衡：开' : '自动白平衡：关';
+      btn.textContent = wbEnabled ? '连续白平衡：开' : '连续白平衡：关';
       btn.className = wbEnabled ? 'ok mini' : 'mini';
+      btnDehaze.textContent = dehazeEnabled ? '去灰通透：开' : '去灰通透：关';
+      btnDehaze.className = dehazeEnabled ? 'ok mini' : 'mini';
       if (!wbEnabled) {
         tag.textContent = '已关闭';
         tag.style.color = 'var(--muted)';
+      } else if (wb.hw_mode === 'Continuous') {
+        tag.textContent = '纯硬件连续（同 MVV）';
+        tag.style.color = '#86efac';
+      } else if (wb.hw_mode === 'Once') {
+        tag.textContent = '纯硬件单次已锁定';
+        tag.style.color = '#93c5fd';
       } else if (wb.locked) {
-        tag.textContent = '已锁定校准';
+        tag.textContent = '软件单次已锁定';
         tag.style.color = '#93c5fd';
       } else {
-        tag.textContent = wb.hw_mode === 'Continuous' ? '硬件+软件保持' : '软件持续保持';
-        tag.style.color = '#86efac';
+        tag.textContent = '软件白平衡兜底';
+        tag.style.color = '#fcd34d';
       }
     }
 
@@ -835,13 +893,27 @@
       document.getElementById('swapTag').textContent = swapRunning
         ? `已触发 ${sw.trigger_count ?? 0} 次`
         : '已停止';
-      document.getElementById('swapStatus').textContent = sw.status_text || '未开启';
+      const mode = sw.mode || 'motion';
+      if (document.activeElement?.id !== 'swapModeSelect') {
+        document.getElementById('swapModeSelect').value = mode;
+      }
+      document.getElementById('swapSkipEmptyRow').style.display = mode === 'motion' ? 'flex' : 'none';
+      document.getElementById('swapCompleteRow').style.display = mode === 'strict' ? 'flex' : 'none';
+      document.getElementById('swapSkipEmpty').checked = sw.skip_empty !== false;
+
+      document.getElementById('swapStatus').textContent = sw.bg_stale_hint
+        ? `${sw.status_text || '未开启'}（${sw.bg_stale_hint}）`
+        : (sw.status_text || '未开启');
+      const modeLabel = mode === 'motion' ? '变动静止即拍' : '严格完整入镜';
+      const bgLabel = sw.has_bg_ref ? `已校准(${sw.bg_calib_frames || 1}帧)` : '未校准';
+      document.getElementById('swapDiag').textContent =
+        `模式：${modeLabel} ｜ 背景：${bgLabel} ｜ 占比：${((sw.fg_ratio || 0) * 100).toFixed(2)}%`;
       document.getElementById('btnClearBg').disabled = !sw.has_bg_ref;
       if (document.activeElement?.id !== 'swapHoldNum') {
         document.getElementById('swapHoldNum').value = Number(sw.hold_sec ?? 1.0).toFixed(1);
       }
       if (document.activeElement?.id !== 'swapFgNum') {
-        document.getElementById('swapFgNum').value = Math.round(sw.fg_thresh ?? 38);
+        document.getElementById('swapFgNum').value = Math.round(sw.fg_thresh ?? 24);
       }
       document.getElementById('swapRequireComplete').checked = sw.require_complete !== false;
       const pct = swapRunning && sw.state === 'stabilizing'
@@ -849,22 +921,39 @@
         : 0;
       document.getElementById('swapBarFill').style.width = `${pct}%`;
 
-      // Draw object completeness bounding box over the live image
+      // Draw pixel-exact bounding box in strict mode (or subtle reference in motion mode if bg is calibrated)
       const box = document.getElementById('bboxOverlay');
       const tag = document.getElementById('bboxTag');
-      if (connected && swapRunning && Array.isArray(sw.bbox) && sw.bbox.length === 4 && sw.object_present) {
+      const img = document.getElementById('liveImg');
+      const showBox = mode === 'strict' || (mode === 'motion' && sw.has_bg_ref);
+      if (connected && swapRunning && showBox && Array.isArray(sw.bbox) && sw.bbox.length === 4 && sw.object_present && img.naturalWidth > 0 && img.clientWidth > 0) {
         const [x0, y0, x1, y1] = sw.bbox;
-        box.style.left = `${(x0 * 100).toFixed(2)}%`;
-        box.style.top = `${(y0 * 100).toFixed(2)}%`;
-        box.style.width = `${Math.max(1, (x1 - x0) * 100).toFixed(2)}%`;
-        box.style.height = `${Math.max(1, (y1 - y0) * 100).toFixed(2)}%`;
-        box.classList.toggle('partial', !sw.object_complete);
-        if (!sw.object_complete) {
+        const elemW = img.clientWidth;
+        const elemH = img.clientHeight;
+        const natRatio = img.naturalWidth / img.naturalHeight;
+        const elemRatio = elemW / elemH;
+        let drawW = elemW, drawH = elemH, offX = 0, offY = 0;
+        if (elemRatio > natRatio) {
+          drawW = elemH * natRatio;
+          offX = (elemW - drawW) / 2;
+        } else {
+          drawH = elemW / natRatio;
+          offY = (elemH - drawH) / 2;
+        }
+        box.style.left = `${(offX + x0 * drawW).toFixed(1)}px`;
+        box.style.top = `${(offY + y0 * drawH).toFixed(1)}px`;
+        box.style.width = `${Math.max(8, (x1 - x0) * drawW).toFixed(1)}px`;
+        box.style.height = `${Math.max(8, (y1 - y0) * drawH).toFixed(1)}px`;
+        const isPartial = mode === 'strict' && !sw.object_complete;
+        box.classList.toggle('partial', isPartial);
+        if (isPartial) {
           tag.textContent = '未完整入镜';
         } else if (sw.state === 'stabilizing') {
-          tag.textContent = `完整静止 ${(sw.stable_elapsed_sec || 0).toFixed(1)}/${Number(sw.hold_sec || 1).toFixed(1)}s`;
+          tag.textContent = `静止 ${(sw.stable_elapsed_sec || 0).toFixed(1)}/${Number(sw.hold_sec || 1).toFixed(1)}s`;
+        } else if (sw.state === 'moving') {
+          tag.textContent = '变动中...';
         } else {
-          tag.textContent = '已抓拍 · 待换件';
+          tag.textContent = '已截屏 · 待下次变动';
         }
         box.style.display = 'block';
       } else {
@@ -1050,6 +1139,9 @@
         refreshDevices();
       }
 
+      if (st.version) {
+        document.getElementById('verBadge').textContent = 'v' + st.version;
+      }
       const dot = document.getElementById('statusDot');
       dot.classList.toggle('on', !!st.connected);
       const dev = st.device || {};

@@ -101,7 +101,7 @@ def test_auto_swap_detector_unit() -> None:
         return arr
 
     det = srv.AutoSwapDetector()
-    det.configure(enabled=True, hold_sec=1.0, edge_margin_pct=4.0)
+    det.configure(enabled=True, mode="strict", hold_sec=1.0, edge_margin_pct=4.0)
     t = 0.0
 
     # 1. Empty background for 2 seconds -> must NOT capture
@@ -154,7 +154,7 @@ def test_auto_swap_detector_unit() -> None:
 
     # 6. Uneven white-table lighting gradient (left shadow 125 -> top-right bright 220) + small centered dark part
     det_shade = srv.AutoSwapDetector()
-    det_shade.configure(enabled=True, hold_sec=1.0, edge_margin_pct=2.5)
+    det_shade.configure(enabled=True, mode="strict", hold_sec=1.0, edge_margin_pct=2.5)
     h, w = 240, 320
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     shaded_bg = np.clip(125.0 + 75.0 * (xx / w) + 25.0 * (1.0 - yy / h), 0, 255)
@@ -174,7 +174,7 @@ def test_auto_swap_detector_unit() -> None:
     assert x0 > 0.30 and x1 < 0.70 and y0 > 0.25 and y1 < 0.75, f"Bbox not tight around small part: {det_shade.bbox_norm}"
     # 7. Equal-luminance RED capacitor on dark purple-gray mat (invisible to grayscale, clear in RGB!)
     det_rgb = srv.AutoSwapDetector()
-    det_rgb.configure(enabled=True, hold_sec=1.0, edge_margin_pct=2.5)
+    det_rgb.configure(enabled=True, mode="strict", hold_sec=1.0, edge_margin_pct=2.5)
     mat_bg = np.full((240, 320, 3), [95, 85, 110], dtype=np.uint8)
     det_rgb.set_background(mat_bg)
     red_cap = mat_bg.copy()
@@ -185,28 +185,168 @@ def test_auto_swap_detector_unit() -> None:
         f"RGB detector failed to see equal-luminance red capacitor: bbox={det_rgb.bbox_norm}, fg={det_rgb.fg_ratio}"
     )
 
-    # 8. Small component (~0.5% area) must still be detected with lowered min_area_ratio=0.003
-    tiny_part = mat_bg.copy()
-    tiny_part[110:128, 150:172] = [30, 120, 220]  # 18x22 / (240x320) ≈ 0.52%
-    assert det_rgb.process(tiny_part, 0.2) is False
-    assert det_rgb.object_present is True and det_rgb.object_complete is True, (
-        f"Detector missed small 0.5% component: fg={det_rgb.fg_ratio}, bbox={det_rgb.bbox_norm}"
+    # 8. Tiny blue ceramic disc capacitor (~0.14% area!) on a busy purple ruler mat with white tick lines + sensor noise
+    det_ruler = srv.AutoSwapDetector()
+    det_ruler.configure(enabled=True, mode="strict", hold_sec=1.0, edge_margin_pct=2.0)
+    rng = np.random.default_rng(42)
+    ruler_base = np.full((360, 480, 3), [95, 85, 112], dtype=np.float32)
+    # Draw crisp white horizontal & vertical ruler tick marks + bright ceiling reflection bar
+    ruler_base[180:182, 40:440] = [230, 230, 235]
+    ruler_base[30:330, 160:162] = [230, 230, 235]
+    for x in range(60, 430, 16):
+        ruler_base[170:192, x : x + 2] = [225, 225, 230]
+    ruler_base[110:122, 260:420] = [220, 225, 215]  # fluorescent reflection
+
+    # 5-frame empty calibration with realistic sensor noise + subtle flicker
+    calib_frames = [
+        np.clip(ruler_base + rng.normal(0, 3.0, ruler_base.shape), 0, 255).astype(np.uint8)
+        for _ in range(5)
+    ]
+    det_ruler.set_background_frames(calib_frames, exposure_us=10000.0, gain=1.0)
+
+    # Empty noisy ruler frame must NOT false-trigger
+    empty_noisy = np.clip(ruler_base + rng.normal(0, 3.0, ruler_base.shape), 0, 255).astype(np.uint8)
+    assert det_ruler.process(empty_noisy, 0.0) is False
+    assert det_ruler.object_present is False, f"Noisy calibrated ruler mat falsely triggered: fg={det_ruler.fg_ratio}"
+
+    # Tiny 18x18 blue disc (~0.18% of 480x360) placed right over the ruler lines!
+    tiny_blue = empty_noisy.copy()
+    tiny_blue[130:148, 200:218] = [30, 125, 240]
+    t = 0.2
+    assert det_ruler.process(tiny_blue, t) is False
+    assert det_ruler.object_present is True and det_ruler.object_complete is True, (
+        f"Missed tiny 0.18% blue cap on ruler mat: present={det_ruler.object_present}, complete={det_ruler.object_complete}, fg={det_ruler.fg_ratio}, bbox={det_ruler.bbox_norm}"
     )
-    print("[PASS] Unit test: AutoSwapDetector (empty/partial/hold-1s/no-dup/swap/shaded-table/red-cap/tiny-part)")
+    fired_tiny = False
+    for _ in range(7):
+        t += 0.2
+        if det_ruler.process(tiny_blue, t):
+            fired_tiny = True
+            break
+    assert fired_tiny is True, "Tiny blue cap did not trigger capture after 1.0s"
+
+    # Direct tiny-to-tiny swap at the EXACT same spot (blue -> red, NO empty frame between!)
+    tiny_red = empty_noisy.copy()
+    tiny_red[130:148, 200:218] = [215, 45, 45]
+    fired_swap = False
+    for _ in range(12):
+        t += 0.2
+        if det_ruler.process(tiny_red, t):
+            fired_swap = True
+            break
+    assert fired_swap is True, "Direct tiny-to-tiny swap at same position failed to trigger second capture"
+    assert det_ruler.trigger_count == 2
+
+    # 9. White/silver part on pure white background (tiny interior color diff, caught by edge/contour channel!)
+    det_wow = srv.AutoSwapDetector()
+    det_wow.configure(enabled=True, mode="strict", hold_sec=1.0, edge_margin_pct=2.0)
+    white_bg = np.full((360, 480, 3), [225, 225, 225], dtype=np.uint8)
+    det_wow.set_background_frames([white_bg, white_bg, white_bg])
+    white_part = white_bg.copy()
+    # White cap with almost identical fill [220,220,220] and subtle gray rim [165,165,165]
+    white_part[140:200, 190:260] = [220, 220, 220]
+    white_part[140:144, 190:260] = [165, 165, 165]
+    white_part[196:200, 190:260] = [165, 165, 165]
+    white_part[140:200, 190:194] = [165, 165, 165]
+    white_part[140:200, 256:260] = [165, 165, 165]
+    assert det_wow.process(white_part, 0.2) is False
+    assert det_wow.object_present is True and det_wow.object_complete is True, (
+        f"Missed white-on-white part via edge channel: fg={det_wow.fg_ratio}, bbox={det_wow.bbox_norm}"
+    )
+    print("[PASS] Unit test: AutoSwapDetector strict mode (ruler-noise/tiny-blue-0.18%/direct-tiny-swap/white-on-white/red-cap)")
+
+
+def test_motion_mode_unit() -> None:
+    """Verify new default 'motion' mode: change -> still 1s -> snap, dedup on shadow-pass, skip empty when bg set."""
+    import numpy as np
+
+    det = srv.AutoSwapDetector()
+    det.configure(enabled=True, mode="motion", hold_sec=1.0, skip_empty=True)
+    bg = np.full((240, 320, 3), [100, 95, 108], dtype=np.uint8)
+    det.set_background_frames([bg, bg, bg])
+
+    # 1. Start quiet on empty table -> should NOT capture
+    t = 0.0
+    for _ in range(8):
+        t += 0.2
+        assert det.process(bg, t) is False
+
+    # 2. Hand puts a tiny blue capacitor down -> motion -> settles for 1.0s -> CAPTURES #1!
+    hand = bg.copy()
+    hand[100:240, 120:280] = [210, 175, 150]
+    t += 0.2
+    assert det.process(hand, t) is False
+    assert det.state == "moving"
+
+    item1 = bg.copy()
+    item1[115:130, 150:166] = [30, 120, 235]  # tiny part!
+    fired1 = False
+    for _ in range(8):
+        t += 0.2
+        if det.process(item1, t):
+            fired1 = True
+            break
+    assert fired1 is True and det.trigger_count == 1, "Motion mode failed to capture after hand placed tiny item"
+
+    # 3. Passing shadow darkens briefly then leaves (returns to exact same item1) -> MUST DEDUP (skip)!
+    shadow = np.clip(item1.astype(np.int32) - 45, 0, 255).astype(np.uint8)
+    t += 1.0  # past cooldown
+    assert det.process(shadow, t) is False
+    for _ in range(8):
+        t += 0.2
+        assert det.process(item1, t) is False, "Shadow passing & leaving falsely triggered duplicate capture"
+    assert det.trigger_count == 1
+
+    # 4. User removes item1 -> empty desk stays still for 1.6s -> MUST SKIP EMPTY TABLE!
+    t += 0.2
+    assert det.process(hand, t) is False
+    for _ in range(9):
+        t += 0.2
+        assert det.process(bg, t) is False, "Empty desk should be skipped when empty background is calibrated"
+    assert det.trigger_count == 1
+
+    # 5. User places item2 (even touching edge!) -> settles 1.0s -> CAPTURES #2!
+    item2 = bg.copy()
+    item2[5:40, 5:45] = [210, 45, 45]
+    t += 0.2
+    assert det.process(hand, t) is False
+    fired2 = False
+    for _ in range(8):
+        t += 0.2
+        if det.process(item2, t):
+            fired2 = True
+            break
+    assert fired2 is True and det.trigger_count == 2, "Motion mode failed to capture item2"
+    print("[PASS] Unit test: AutoSwapDetector default motion mode (place->1s snap / shadow-dedup / skip-empty / item2)")
 
 
 def test_white_balance_unit() -> None:
     import numpy as np
 
-    wb = srv.WhiteBalanceProcessor(enabled=True)
-    # Simulate yellow-cast white table (R & G high, B low)
+    # 1. Software fallback when hardware BalanceWhiteAuto is unsupported
+    wb = srv.WhiteBalanceProcessor(enabled=True, dehaze=False)
+    wb.hw_mode = "unsupported"
     yellow_frame = np.full((120, 160, 3), [190, 180, 125], dtype=np.uint8)
     gains = wb.calibrate_once(yellow_frame)
     corrected = wb.apply(yellow_frame, update_gains=False)
     means = corrected.reshape(-1, 3).mean(axis=0)
     spread = float(means.max() - means.min())
-    assert spread < 8.0, f"White balance failed to neutralize yellow cast: means={means}, gains={gains}"
-    print(f"[PASS] Unit test: WhiteBalanceProcessor (gains={gains}, corrected_means={[round(float(x),1) for x in means]})")
+    assert spread < 8.0, f"Software WB failed to neutralize yellow cast: means={means}, gains={gains}"
+
+    # 2. Pure hardware mode (Continuous) MUST NOT run software multiplication (zero fighting!)
+    wb_hw = srv.WhiteBalanceProcessor(enabled=True, dehaze=False)
+    wb_hw.hw_mode = "Continuous"
+    assert wb_hw.using_hw is True
+    out_hw = wb_hw.apply(yellow_frame, update_gains=True)
+    assert np.array_equal(out_hw, yellow_frame), "Hardware WB mode must NOT double-apply software scaling"
+
+    # 3. Dehaze LUT gently deepens washed-out gray blacks while keeping white bright
+    wb_dh = srv.WhiteBalanceProcessor(enabled=True, dehaze=True)
+    wb_dh.hw_mode = "Continuous"
+    hazy = np.array([[[65, 65, 65], [235, 235, 235]]], dtype=np.uint8)
+    crisp = wb_dh.apply(hazy, update_gains=False)
+    assert int(crisp[0, 0, 0]) < 52 and int(crisp[0, 1, 0]) > 220, f"Unexpected dehaze LUT output: {crisp}"
+    print(f"[PASS] Unit test: WhiteBalanceProcessor (hw-bypass=exact, sw-gains={gains}, dehaze 65->{int(crisp[0,0,0])}, 235->{int(crisp[0,1,0])})")
 
 
 def test_end_to_end_server() -> None:
@@ -228,9 +368,11 @@ def test_end_to_end_server() -> None:
     try:
         wait_server_ready()
 
-        # 1. Web UI & status
-        code, html, _ = http_get("/")
+        # 1. Web UI & status (also verify no-store cache header so updates always load fresh)
+        code, html, ui_hdrs = http_get("/")
         assert code == 200 and b"interactiveBar" in html, "UI missing interactive capture bar"
+        cc = ui_hdrs.get("Cache-Control") or ui_hdrs.get("cache-control") or ""
+        assert "no-store" in cc.lower(), f"Expected no-store Cache-Control on /, got {cc}"
         code, st_raw, _ = http_get("/api/status?ui=1")
         st = json.loads(st_raw.decode("utf-8"))
         assert st["connected"] is True and st["backend"] == "sim" and st["ui_active"] is True
@@ -482,6 +624,7 @@ if __name__ == "__main__":
     test_resilient_disk_write_unit()
     test_pure_png_fallback_unit()
     test_auto_swap_detector_unit()
+    test_motion_mode_unit()
     test_white_balance_unit()
     test_end_to_end_server()
     print("\nALL TESTS PASSED!")
