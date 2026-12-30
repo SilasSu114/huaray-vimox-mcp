@@ -24,10 +24,10 @@ if "%FOUND%"=="0" (
 ) else (
     echo.
     echo Done! Open a new chat in ViMo X and type / to pick:
-    echo   /huaray-setup   ^(check camera and MCP environment^)
+    echo   /huaray-setup   ^(check camera, WB, auto-swap and MCP status^)
     echo   /huaray-snap    ^(interactive popup confirmation + recognition^)
-    echo   /huaray-watch   ^(fixed-interval continuous capture + recognition^)
-    echo   /huaray-tune    ^(adjust manual exposure and gain + re-snap^)
+    echo   /huaray-watch   ^(interval capture or motion-then-still auto snap^)
+    echo   /huaray-tune    ^(adjust exposure, gain, hardware WB and dehaze^)
     echo   /huaray-recent  ^(compare recent 1-6 captured frames^)
 )
 pause

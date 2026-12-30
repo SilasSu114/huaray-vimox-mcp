@@ -75,10 +75,10 @@ install-skills.bat "D:\path\to\your\project\.agents\skills"
 
 | Slash 命令 | 作用 |
 | --- | --- |
-| `/huaray-setup` | 检查 MCP 与相机状态、曝光/增益合法范围，引导连接与弹出预览窗 |
+| `/huaray-setup` | 检查 MCP 与相机状态、曝光/增益合法范围、白平衡与换件自动拍状态，引导连接与弹出预览窗 |
 | `/huaray-snap` | **默认触发交互式弹窗拍图**：弹出预览窗让你实时决定拍不拍、单拍还是连拍，确认后直接识图 |
-| `/huaray-watch` | 开启固定间隔连续抓拍，逐帧识别工件与缺陷并输出汇总对比表 |
-| `/huaray-tune` | 读取相机真实参数范围，热更新手动曝光与增益并复拍检查画质 |
+| `/huaray-watch` | 开启固定间隔连续抓拍或“换件变动静止 1 秒自动截屏”，逐帧识别工件与缺陷并输出汇总表 |
+| `/huaray-tune` | 读取相机真实参数范围，热更新曝光、增益、纯硬件白平衡与去灰通透并复拍检查画质 |
 | `/huaray-recent` | 一次拉取最近 1–6 张抓拍画面，对比前后变化 |
 
 ---
@@ -166,7 +166,7 @@ python server.py [--host 127.0.0.1] [--port 8765]
 python tests/test_server.py
 ```
 
-测试会在独立端口启动仿真服务（`--no-browser --no-popup`），完整覆盖：Web UI、REST API、Streamable HTTP MCP 握手、全部 10 个工具、交互式单拍确认、交互式间隔连拍确认、取消流程、超时续等（`capture_interactive_poll`）以及磁盘写锁容错。
+测试会在独立端口启动仿真服务（`--no-browser --no-popup`），完整覆盖：Web UI 与防缓存头、REST API、Streamable HTTP MCP 握手、全部 11 个工具、交互式单拍/连拍/取消/45s 超时续等（`capture_interactive_poll`）、默认变动静止自动截屏与严格完整入镜模式、纯硬件优先白平衡与去灰 LUT，以及磁盘写锁容错。
 
 ## License
 

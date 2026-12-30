@@ -63,7 +63,7 @@ except Exception:
     HAS_CV2 = False
 
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 BASE_DIR = Path(__file__).resolve().parent
 UI_PATH = BASE_DIR / "ui.html"
 CAPTURE_DIR = BASE_DIR / "captures"
@@ -2338,10 +2338,11 @@ class McpDispatcher:
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": "huaray-vimox-mcp", "version": VERSION},
                         "instructions": (
-                            "华睿工业相机实时预览与动态抓拍 MCP 服务。"
+                            "华睿工业相机实时预览、交互拍图与换件自动截屏 MCP 服务。"
                             "推荐优先调用 capture_interactive 弹出实时确认窗口，让用户调整工件与参数后决定是否拍摄及拍摄方式；"
-                            "若用户要求直接不弹窗抓拍或连续监测，可调用 capture_control、get_latest_frame、wait_next_capture 或 get_recent_frames；"
-                            "调用 camera_set_params 调节手动曝光和增益。"
+                            "若用户需要换件后自动抓拍（变动后静止 1 秒自动截屏），调用 auto_swap_control（默认 mode='motion'，可配合 calibrate_bg 跳过空台面）再用 wait_next_capture 接收新图；"
+                            "若用户要求直接不弹窗抓拍或固定间隔连续监测，可调用 capture_control、get_latest_frame、wait_next_capture 或 get_recent_frames；"
+                            "调用 camera_set_params 调节手动曝光、增益、纯硬件优先白平衡（auto_wb / wb_once）与去灰通透（dehaze）。"
                         ),
                     },
                 },
