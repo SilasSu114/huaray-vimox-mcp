@@ -6,6 +6,11 @@ description: 弹出实时预览确认窗口，让用户边看画面边决定要�
 
 # 华睿相机交互弹窗拍图识别
 
+## 前置硬约束（必须遵守）
+
+- 仅通过已挂载的相机 MCP 工具（`capture_interactive`、`capture_interactive_poll`、`capture_control`、`camera_connect` 等）操作相机。
+- **若当前会话未挂载相机 MCP 工具、MCP 已关闭或本地 `8765` 服务未启动**：立即停止并提示用户启动 `start-camera.bat`（或 `start-sim.bat` / `start-webcam.bat`）并在 ViMo X「设置 → MCP」中开启服务。**严禁**使用 PowerShell / Shell 搜索用户本地脚本、复制并偷跑 `server.py`、绕过 MCP 调 HTTP 接口或私自启动仿真模式（`--sim`）冒充采图。
+
 ## 默认流程（交互确认弹窗）
 
 除非用户明确要求“直接拍 / 不弹窗”，默认优先使用交互确认弹窗，让用户完全掌控拍摄时机与方式：
