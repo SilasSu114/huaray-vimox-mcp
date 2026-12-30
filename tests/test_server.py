@@ -151,7 +151,28 @@ def test_auto_swap_detector_unit() -> None:
             break
     assert fired_b is True, "Swapped Item B should trigger second auto-swap capture after 1.0s"
     assert det.trigger_count == 2
-    print("[PASS] Unit test: AutoSwapDetector (empty/partial/hold-1s/no-dup/swap)")
+
+    # 6. Uneven white-table lighting gradient (left shadow 125 -> top-right bright 220) + small centered dark part
+    det_shade = srv.AutoSwapDetector()
+    det_shade.configure(enabled=True, hold_sec=1.0, edge_margin_pct=2.5)
+    h, w = 240, 320
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    shaded_bg = np.clip(125.0 + 75.0 * (xx / w) + 25.0 * (1.0 - yy / h), 0, 255)
+    shaded_empty = np.repeat(shaded_bg[:, :, None].astype(np.uint8), 3, axis=2)
+    # Empty shaded table must NOT show a giant foreground box
+    assert det_shade.process(shaded_empty, 0.0) is False
+    assert det_shade.object_present is False, f"Shaded empty table falsely detected as object: bbox={det_shade.bbox_norm}, fg={det_shade.fg_ratio}"
+
+    # Small centered component on shaded white table must get a TIGHT box (never touching edges)
+    shaded_part = shaded_empty.copy()
+    shaded_part[85:155, 130:190] = [60, 45, 45]
+    assert det_shade.process(shaded_part, 0.2) is False
+    assert det_shade.object_present is True and det_shade.object_complete is True, (
+        f"Expected tight complete bbox on shaded table, got present={det_shade.object_present}, complete={det_shade.object_complete}, bbox={det_shade.bbox_norm}"
+    )
+    x0, y0, x1, y1 = det_shade.bbox_norm or [0, 0, 1, 1]
+    assert x0 > 0.30 and x1 < 0.70 and y0 > 0.25 and y1 < 0.75, f"Bbox not tight around small part: {det_shade.bbox_norm}"
+    print("[PASS] Unit test: AutoSwapDetector (empty/partial/hold-1s/no-dup/swap/shaded-table)")
 
 
 def test_end_to_end_server() -> None:

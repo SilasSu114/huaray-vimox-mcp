@@ -554,6 +554,14 @@
           <span style="color:var(--muted);font-size:12px;">静止等待（秒）</span>
           <input id="swapHoldNum" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:74px;">
         </div>
+        <div class="row" style="justify-content:space-between;">
+          <span style="color:var(--muted);font-size:12px;">抗阴影阈值（8–100）</span>
+          <input id="swapFgNum" type="number" min="8" max="100" step="2" value="26" style="width:74px;">
+        </div>
+        <label class="row" style="font-size:12px;color:#cbd5e1;cursor:pointer;gap:6px;">
+          <input id="swapRequireComplete" type="checkbox" checked onchange="updateSwapOptions()">
+          <span>防切边（要求完整入镜才触发）</span>
+        </label>
         <div class="row">
           <button id="btnSwap" class="ok" style="flex:1" onclick="toggleAutoSwap()">开启换件自动拍</button>
           <button class="mini" onclick="swapReset()" title="重新等待下一个完整物品">重置</button>
@@ -725,9 +733,20 @@
       try {
         showErr('');
         const hold_sec = parseFloat(document.getElementById('swapHoldNum').value) || 1.0;
-        const st = await postJson('/api/auto_swap/config', { enabled: !swapRunning, hold_sec });
+        const fg_thresh = parseFloat(document.getElementById('swapFgNum').value) || 26;
+        const require_complete = document.getElementById('swapRequireComplete').checked;
+        const st = await postJson('/api/auto_swap/config', { enabled: !swapRunning, hold_sec, fg_thresh, require_complete });
         applyStatus(st);
         showToast(swapRunning ? '已开启换件完整静止自动抓拍' : '已停止换件自动抓拍');
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function updateSwapOptions() {
+      try {
+        const fg_thresh = Math.min(100, Math.max(8, parseFloat(document.getElementById('swapFgNum').value) || 26));
+        const require_complete = document.getElementById('swapRequireComplete').checked;
+        const st = await postJson('/api/auto_swap/config', { fg_thresh, require_complete });
+        applyStatus(st);
       } catch (e) { showErr(e.message); }
     }
 
@@ -772,6 +791,10 @@
       if (document.activeElement?.id !== 'swapHoldNum') {
         document.getElementById('swapHoldNum').value = Number(sw.hold_sec ?? 1.0).toFixed(1);
       }
+      if (document.activeElement?.id !== 'swapFgNum') {
+        document.getElementById('swapFgNum').value = Math.round(sw.fg_thresh ?? 26);
+      }
+      document.getElementById('swapRequireComplete').checked = sw.require_complete !== false;
       const pct = swapRunning && sw.state === 'stabilizing'
         ? Math.min(100, Math.round(((sw.stable_elapsed_sec || 0) / Math.max(0.1, sw.hold_sec || 1.0)) * 100))
         : 0;
@@ -966,6 +989,9 @@
       const val = Math.min(10, Math.max(0.3, Number(e.target.value) || 1.0));
       e.target.value = val.toFixed(1);
       postJson('/api/auto_swap/config', { hold_sec: val }).catch(() => {});
+    });
+    document.getElementById('swapFgNum').addEventListener('change', () => {
+      updateSwapOptions();
     });
 
     function applyStatus(st, syncInputs = true) {

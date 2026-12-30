@@ -63,7 +63,7 @@ except Exception:
     HAS_CV2 = False
 
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 BASE_DIR = Path(__file__).resolve().parent
 UI_PATH = BASE_DIR / "ui.html"
 CAPTURE_DIR = BASE_DIR / "captures"
@@ -592,6 +592,57 @@ def _downsample_gray(rgb: np.ndarray, target_w: int = 160) -> np.ndarray:
     return 0.299 * sub[:, :, 0] + 0.587 * sub[:, :, 1] + 0.114 * sub[:, :, 2]
 
 
+def _estimate_shaded_background(gray: np.ndarray) -> np.ndarray:
+    """Estimate a smooth 2D lighting/vignetting background plane from the 4 border strips.
+
+    Eliminates uneven overhead-lamp shadows on white tables without requiring manual calibration.
+    Pure numpy, <1 ms on a 160x120 thumbnail.
+    """
+    h, w = gray.shape
+    bw = max(3, min(8, w // 18))
+    bh = max(3, min(8, h // 18))
+
+    # Row/col medians along borders resist a small object touching one side of the border
+    top_p = np.median(gray[:bh, :], axis=0)      # (w,)
+    bot_p = np.median(gray[-bh:, :], axis=0)     # (w,)
+    left_p = np.median(gray[:, :bw], axis=1)     # (h,)
+    right_p = np.median(gray[:, -bw:], axis=1)   # (h,)
+
+    # Mild 1D smoothing along each border (window = 7) to suppress noise
+    k = 7
+    pad = k // 2
+    def _smooth1d(v: np.ndarray) -> np.ndarray:
+        padded = np.pad(v, (pad, pad), mode="edge")
+        return np.convolve(padded, np.ones(k, dtype=np.float32) / k, mode="valid")
+
+    top_s = _smooth1d(top_p)
+    bot_s = _smooth1d(bot_p)
+    left_s = _smooth1d(left_p)
+    right_s = _smooth1d(right_p)
+
+    vy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    vx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+
+    # Vertical bilinear plane from top/bottom borders
+    bg_v = top_s[None, :] * (1.0 - vy) + bot_s[None, :] * vy
+    # Residual horizontal shading adjustment from left/right borders
+    left_res = left_s - (top_s[0] * (1.0 - vy[:, 0]) + bot_s[0] * vy[:, 0])
+    right_res = right_s - (top_s[-1] * (1.0 - vy[:, 0]) + bot_s[-1] * vy[:, 0])
+    bg = bg_v + left_res[:, None] * (1.0 - vx) + right_res[:, None] * vx
+    return bg
+
+
+def _morph_majority_3x3(mask: np.ndarray) -> np.ndarray:
+    """Fast pure-numpy 3x3 majority filter to erase isolated speckles and thin shadow wisps."""
+    p = np.pad(mask.astype(np.uint8), 1, mode="constant", constant_values=0)
+    total = (
+        p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
+        + p[1:-1, :-2] + p[1:-1, 1:-1] + p[1:-1, 2:]
+        + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    )
+    return total >= 5
+
+
 @dataclass
 class AutoSwapDetector:
     """Lightweight numpy detector: captures once after item swap once a complete object stays still >= hold_sec.
@@ -608,10 +659,11 @@ class AutoSwapDetector:
     hold_sec: float = 1.0
     change_thresh: float = 10.0
     motion_thresh: float = 4.0
-    fg_thresh: float = 22.0
-    min_area_ratio: float = 0.015
+    fg_thresh: float = 26.0
+    min_area_ratio: float = 0.012
     max_area_ratio: float = 0.85
-    edge_margin_pct: float = 4.0
+    edge_margin_pct: float = 2.5
+    require_complete: bool = True
     cooldown_sec: float = 0.8
 
     # Runtime state
@@ -643,6 +695,7 @@ class AutoSwapDetector:
         motion_thresh: float | None = None,
         fg_thresh: float | None = None,
         edge_margin_pct: float | None = None,
+        require_complete: bool | None = None,
     ) -> None:
         if hold_sec is not None:
             self.hold_sec = round(max(0.3, min(10.0, float(hold_sec))), 2)
@@ -651,9 +704,11 @@ class AutoSwapDetector:
         if motion_thresh is not None:
             self.motion_thresh = round(max(0.5, min(30.0, float(motion_thresh))), 1)
         if fg_thresh is not None:
-            self.fg_thresh = round(max(5.0, min(100.0, float(fg_thresh))), 1)
+            self.fg_thresh = round(max(8.0, min(100.0, float(fg_thresh))), 1)
         if edge_margin_pct is not None:
             self.edge_margin_pct = round(max(0.0, min(15.0, float(edge_margin_pct))), 1)
+        if require_complete is not None:
+            self.require_complete = bool(require_complete)
         if enabled is not None:
             new_on = bool(enabled)
             if new_on and not self.enabled:
@@ -689,32 +744,39 @@ class AutoSwapDetector:
     def _analyze_object(self, gray: np.ndarray) -> tuple[bool, bool, float, list[float] | None, str]:
         h, w = gray.shape
         if self.bg_frame is not None and self.bg_frame.shape == gray.shape:
-            diff_bg = np.abs(gray - self.bg_frame)
-        else:
-            # Estimate uniform background from the four border strips when no empty bg frame is calibrated
-            bw = max(2, min(6, w // 20))
-            bh = max(2, min(6, h // 20))
-            border_pixels = np.concatenate(
-                [
-                    gray[:bh, :].ravel(),
-                    gray[-bh:, :].ravel(),
-                    gray[:, :bw].ravel(),
-                    gray[:, -bw:].ravel(),
-                ]
+            # Align global exposure/LED brightness drift using border median residual
+            raw_diff = gray - self.bg_frame
+            bw = max(3, min(8, w // 18))
+            bh = max(3, min(8, h // 18))
+            border_drift = float(
+                np.median(
+                    np.concatenate(
+                        [
+                            raw_diff[:bh, :].ravel(),
+                            raw_diff[-bh:, :].ravel(),
+                            raw_diff[:, :bw].ravel(),
+                            raw_diff[:, -bw:].ravel(),
+                        ]
+                    )
+                )
             )
-            bg_val = float(np.median(border_pixels))
-            diff_bg = np.abs(gray - bg_val)
+            diff_bg = np.abs(raw_diff - border_drift)
+        else:
+            # Smooth 2D shaded background removes uneven white-table shadows & ceiling reflections
+            bg_plane = _estimate_shaded_background(gray)
+            diff_bg = np.abs(gray - bg_plane)
 
-        fg = diff_bg > self.fg_thresh
+        fg_raw = diff_bg > self.fg_thresh
+        fg = _morph_majority_3x3(fg_raw)
         fg_ratio = float(fg.mean())
         if fg_ratio < self.min_area_ratio:
             return False, False, fg_ratio, None, "empty"
         if fg_ratio > self.max_area_ratio:
             return True, False, fg_ratio, [0.0, 0.0, 1.0, 1.0], "too_large"
 
-        # Require a small number of foreground pixels per row/col to ignore isolated noise dots
-        min_col_hits = max(2, int(h * 0.015))
-        min_row_hits = max(2, int(w * 0.015))
+        # Require meaningful pixel support per row/col so faint edge wisps never stretch the bbox
+        min_col_hits = max(3, int(h * 0.03))
+        min_row_hits = max(3, int(w * 0.03))
         col_hits = np.where(fg.sum(axis=0) >= min_col_hits)[0]
         row_hits = np.where(fg.sum(axis=1) >= min_row_hits)[0]
         if col_hits.size == 0 or row_hits.size == 0:
@@ -728,6 +790,9 @@ class AutoSwapDetector:
             round(x1 / float(max(1, w - 1)), 4),
             round(y1 / float(max(1, h - 1)), 4),
         ]
+
+        if not self.require_complete:
+            return True, True, fg_ratio, bbox_norm, "complete"
 
         mx = int(round(w * (self.edge_margin_pct / 100.0)))
         my = int(round(h * (self.edge_margin_pct / 100.0)))
@@ -842,6 +907,7 @@ class AutoSwapDetector:
             "motion_thresh": self.motion_thresh,
             "fg_thresh": self.fg_thresh,
             "edge_margin_pct": self.edge_margin_pct,
+            "require_complete": self.require_complete,
             "has_bg_ref": self.bg_frame is not None,
             "object_present": self.object_present,
             "object_complete": self.object_complete,
@@ -1136,6 +1202,7 @@ class CameraService:
         motion_thresh: float | None = None,
         fg_thresh: float | None = None,
         edge_margin_pct: float | None = None,
+        require_complete: bool | None = None,
         calibrate_bg: bool = False,
         clear_bg: bool = False,
         reset: bool = False,
@@ -1159,6 +1226,7 @@ class CameraService:
                 motion_thresh=motion_thresh,
                 fg_thresh=fg_thresh,
                 edge_margin_pct=edge_margin_pct,
+                require_complete=require_complete,
             )
             return self.status()
 
@@ -1647,8 +1715,9 @@ MCP_TOOLS = [
                 "hold_sec": {"type": "number", "minimum": 0.3, "maximum": 10.0, "default": 1.0, "description": "完整物品静止等待秒数（默认 1.0 秒）"},
                 "change_thresh": {"type": "number", "minimum": 2, "maximum": 60, "description": "换件变化灵敏度（越小越灵敏，默认 10）"},
                 "motion_thresh": {"type": "number", "minimum": 0.5, "maximum": 30, "description": "静止判定阈值（默认 4）"},
-                "fg_thresh": {"type": "number", "minimum": 5, "maximum": 100, "description": "前景与背景色差阈值（默认 22）"},
-                "edge_margin_pct": {"type": "number", "minimum": 0, "maximum": 15, "description": "完整入镜安全边距百分比（默认 4.0%）"},
+                "fg_thresh": {"type": "number", "minimum": 8, "maximum": 100, "description": "前景与背景色差阈值（默认 26，阴影重可调高）"},
+                "edge_margin_pct": {"type": "number", "minimum": 0, "maximum": 15, "description": "完整入镜安全边距百分比（默认 2.5%）"},
+                "require_complete": {"type": "boolean", "default": True, "description": "是否严格要求物品不靠边截断（关闭则换件静止即拍）"},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -1889,6 +1958,7 @@ class McpDispatcher:
                     motion_thresh=args.get("motion_thresh"),
                     fg_thresh=args.get("fg_thresh"),
                     edge_margin_pct=args.get("edge_margin_pct"),
+                    require_complete=args.get("require_complete"),
                 )
                 return [{"type": "text", "text": "已开启换件完整静止自动抓拍：\n" + json.dumps(st["auto_swap"], ensure_ascii=False, indent=2)}]
             if action == "stop":
@@ -2164,6 +2234,7 @@ def make_handler(cam: CameraService, mcp: McpDispatcher):
                             motion_thresh=body.get("motion_thresh"),
                             fg_thresh=body.get("fg_thresh"),
                             edge_margin_pct=body.get("edge_margin_pct"),
+                            require_complete=body.get("require_complete"),
                             calibrate_bg=bool(body.get("calibrate_bg", False)),
                             clear_bg=bool(body.get("clear_bg", False)),
                             reset=bool(body.get("reset", False)),
