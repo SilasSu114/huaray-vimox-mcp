@@ -1,0 +1,920 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>华睿工业相机实时预览与交互拍图 · ViMo X MCP</title>
+  <style>
+    :root {
+      --bg: #0f1319;
+      --panel: #171d26;
+      --card: #1e2633;
+      --border: #2c3748;
+      --text: #e6edf7;
+      --muted: #8b9bb0;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      height: 48px;
+      padding: 0 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--err); display: inline-block; flex-shrink: 0; }
+    .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .mcp-pill {
+      display: flex; align-items: center; gap: 8px;
+      background: var(--card); border: 1px solid var(--border);
+      padding: 4px 10px; border-radius: 6px; font-size: 12px; color: var(--muted);
+    }
+    .mcp-pill code { color: #93c5fd; font-family: Consolas, monospace; }
+    .layout {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 340px;
+      min-height: 0;
+    }
+    .stage {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: #090c10;
+    }
+
+    /* Interactive Capture Confirmation Bar */
+    .interactive-bar {
+      display: none;
+      background: linear-gradient(135deg, #162235 0%, #1a2434 100%);
+      border-bottom: 2px solid var(--accent);
+      padding: 12px 16px;
+      flex-shrink: 0;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+      animation: barPulse 2.2s ease-in-out infinite;
+    }
+    .interactive-bar.active { display: flex; flex-direction: column; gap: 10px; }
+    .interactive-bar.capturing { border-bottom-color: var(--warn); animation: none; }
+    @keyframes barPulse {
+      0%, 100% { border-bottom-color: #3b82f6; }
+      50% { border-bottom-color: #60a5fa; }
+    }
+    .ibar-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .ibar-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 13px;
+      color: #f8fafc;
+    }
+    .pill-live {
+      background: rgba(59, 130, 246, 0.22);
+      border: 1px solid #3b82f6;
+      color: #93c5fd;
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .pill-live.warn {
+      background: rgba(245, 158, 11, 0.2);
+      border-color: var(--warn);
+      color: #fcd34d;
+    }
+    .ibar-prompt {
+      color: #cbd5e1;
+      font-size: 12px;
+      background: rgba(15, 19, 25, 0.55);
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      border-radius: 6px;
+      line-height: 1.5;
+    }
+    .ibar-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .mode-group {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .mode-btn {
+      background: #101620;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 5px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .mode-btn.selected {
+      background: rgba(59, 130, 246, 0.2);
+      border-color: var(--accent);
+      color: #dbeafe;
+      font-weight: 600;
+    }
+    .burst-opts {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      background: rgba(15, 19, 25, 0.65);
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .burst-opts.show { display: inline-flex; }
+    .burst-opts input { width: 58px; padding: 3px 5px; }
+    .ibar-bottom {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .note-input {
+      flex: 1;
+      min-width: 180px;
+      background: #10151d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+    .progress-wrap {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+    }
+    .progress-wrap.show { display: flex; }
+    .progress-track {
+      flex: 1;
+      height: 8px;
+      background: #0f1319;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #3b82f6, #22c55e);
+      transition: width 0.25s ease;
+    }
+
+    .viewport {
+      flex: 1;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      min-height: 0;
+    }
+    .viewport img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      display: none;
+    }
+    .viewport .empty {
+      color: var(--muted);
+      text-align: center;
+      line-height: 1.8;
+      padding: 20px;
+    }
+    .hud {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      background: rgba(15, 19, 25, 0.8);
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 6px;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      color: #cbd5e1;
+      display: flex;
+      gap: 14px;
+      pointer-events: none;
+    }
+    .toast {
+      position: absolute;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(22, 101, 52, 0.94);
+      border: 1px solid #22c55e;
+      color: #dcfce7;
+      padding: 7px 14px;
+      border-radius: 6px;
+      font-size: 12px;
+      display: none;
+      z-index: 15;
+    }
+    .strip {
+      height: 124px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      padding: 8px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .strip-head {
+      display: flex;
+      justify-content: space-between;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .thumbs {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      flex: 1;
+      align-items: center;
+    }
+    .thumb {
+      width: 112px;
+      height: 80px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      overflow: hidden;
+      position: relative;
+      flex-shrink: 0;
+      cursor: pointer;
+      background: #000;
+    }
+    .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .thumb span {
+      position: absolute; left: 0; right: 0; bottom: 0;
+      background: rgba(0, 0, 0, 0.74);
+      font-size: 10px; padding: 2px 4px; color: #e2e8f0;
+      font-family: Consolas, monospace;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    aside {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      padding: 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .card h3 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: #f1f5f9;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field-top { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+    input[type="number"], select {
+      background: #10151d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 7px;
+      font-size: 12px;
+    }
+    input[type="number"] { width: 94px; text-align: right; font-family: Consolas, monospace; }
+    select { width: 100%; }
+    button {
+      background: #273244;
+      color: var(--text);
+      border: 1px solid #384760;
+      border-radius: 6px;
+      padding: 6px 11px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: #324056; }
+    button.primary { background: var(--accent); border-color: #2563eb; color: #fff; font-weight: 600; }
+    button.primary:hover { background: #2563eb; }
+    button.danger { background: #7f1d1d; border-color: #b91c1c; color: #fee2e2; }
+    button.danger:hover { background: #991b1b; }
+    button.ok { background: #166534; border-color: #15803d; color: #dcfce7; font-weight: 600; }
+    button.ok:hover { background: #15803d; }
+    button.mini { padding: 3px 7px; font-size: 11px; }
+    .presets { display: flex; flex-wrap: wrap; gap: 5px; }
+    .err-box {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+      padding: 7px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      display: none;
+      word-break: break-all;
+      line-height: 1.5;
+    }
+    .kv { font-size: 12px; color: var(--muted); line-height: 1.7; }
+    .kv b { color: var(--text); font-weight: 500; }
+    .modal {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.84);
+      display: none; align-items: center; justify-content: center; z-index: 30;
+    }
+    .modal img { max-width: 90vw; max-height: 88vh; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span id="statusDot" class="dot"></span>
+      <span>华睿工业相机工作台</span>
+      <span id="devBadge" style="color:var(--muted);font-weight:400;font-size:12px;">未连接</span>
+    </div>
+    <div class="mcp-pill">
+      <span>ViMo X MCP 地址：</span>
+      <code id="mcpUrl">http://127.0.0.1:8765/mcp</code>
+      <button class="mini" onclick="copyMcp()">复制</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <section class="stage">
+      <!-- Interactive Capture Decision Drawer -->
+      <div id="interactiveBar" class="interactive-bar">
+        <div class="ibar-top">
+          <div class="ibar-title">
+            <span id="ibarPill" class="pill-live">AI 请求拍图</span>
+            <span id="ibarHeading">请调整工件与右侧曝光/增益，确认拍摄方式后回传</span>
+          </div>
+          <span id="ibarMeta" style="font-size:11px;color:var(--muted);font-family:Consolas,monospace;"></span>
+        </div>
+
+        <div id="ibarPrompt" class="ibar-prompt"></div>
+
+        <div id="ibarPendingControls" class="ibar-controls">
+          <div class="mode-group">
+            <button id="modeSingle" class="mode-btn selected" onclick="selectInteractiveMode('single')">单张拍摄（1 张）</button>
+            <button id="modeInterval" class="mode-btn" onclick="selectInteractiveMode('interval')">固定间隔连拍</button>
+            <button id="modeLatest" class="mode-btn" onclick="selectInteractiveMode('latest')">直接用最新帧</button>
+
+            <div id="burstOpts" class="burst-opts">
+              <span>张数</span>
+              <input id="ibarCount" type="number" min="2" max="6" step="1" value="3">
+              <span>间隔(秒)</span>
+              <input id="ibarInterval" type="number" min="0.5" max="15" step="0.5" value="2.0">
+            </div>
+          </div>
+        </div>
+
+        <div id="ibarPendingBottom" class="ibar-bottom">
+          <input id="ibarNote" class="note-input" type="text" placeholder="可选备注（会连同照片一起发给 AI，例如：已调暗场条形光 / 工件背面）">
+          <button class="ok" onclick="confirmInteractive()">确认拍摄并回传 AI</button>
+          <button class="danger" onclick="cancelInteractive()">取消本次拍摄</button>
+        </div>
+
+        <div id="ibarProgress" class="progress-wrap">
+          <span id="ibarProgressText" style="font-size:12px;color:#fcd34d;white-space:nowrap;">正在拍摄...</span>
+          <div class="progress-track"><div id="ibarProgressFill" class="progress-fill"></div></div>
+          <button class="danger mini" onclick="cancelInteractive()">中止</button>
+        </div>
+      </div>
+
+      <div class="viewport">
+        <div class="hud">
+          <span>预览: <b id="hudFps">0.0</b> FPS</span>
+          <span>曝光: <b id="hudExp">10000</b> us</span>
+          <span>增益: <b id="hudGain">1.0</b></span>
+          <span>抓拍: <b id="hudAuto">暂停</b></span>
+        </div>
+        <img id="liveImg" alt="相机实时画面">
+        <div id="emptyHint" class="empty">
+          尚未显示画面<br>
+          请在右侧选择相机源并点击「连接相机」（连华睿真机前请先关闭 MV Viewer）
+        </div>
+        <div id="toast" class="toast"></div>
+      </div>
+
+      <div class="strip">
+        <div class="strip-head">
+          <span>抓拍队列（点击缩略图可放大查看，ViMo X 直接读取这里的图像）</span>
+          <span>累计抓拍：<b id="capCount" style="color:var(--text)">0</b> 帧</span>
+        </div>
+        <div id="thumbs" class="thumbs"></div>
+      </div>
+    </section>
+
+    <aside>
+      <div id="errBox" class="err-box"></div>
+
+      <div class="card">
+        <h3><span>1. 相机连接</span><button class="mini" onclick="refreshDevices()">刷新设备</button></h3>
+        <div class="field">
+          <div class="field-top"><span>相机来源</span></div>
+          <select id="backendSelect" onchange="onBackendChange()">
+            <option value="huaray">华睿工业相机 (Huaray IMV)</option>
+            <option value="webcam">普通 USB 摄像头 (需 opencv-python)</option>
+            <option value="sim">仿真测试模式 (无硬件演示)</option>
+          </select>
+        </div>
+        <select id="devSelect"><option value="">自动选择第一台设备</option></select>
+        <div class="row">
+          <button class="primary" style="flex:1" onclick="connectCam()">连接相机</button>
+          <button style="flex:1" onclick="disconnectCam()">断开</button>
+        </div>
+        <div class="kv" id="devMeta">型号：<b>-</b><br>序列号：<b>-</b> ｜ 接口：<b>-</b></div>
+      </div>
+
+      <div class="card">
+        <h3><span>2. 固定间隔连续抓拍</span><span id="autoTag" style="font-size:11px;color:var(--muted)">已停止</span></h3>
+        <div class="field">
+          <div class="field-top">
+            <span>抓拍间隔（秒）</span>
+            <input id="intervalNum" type="number" min="0.5" max="60" step="0.5" value="2.0">
+          </div>
+          <input id="intervalSlider" type="range" min="0.5" max="30" step="0.5" value="2.0">
+        </div>
+        <div class="row">
+          <button id="btnAuto" class="ok" style="flex:1" onclick="toggleAuto()">开始连续抓拍</button>
+          <button style="flex:1" onclick="snapNow()">立即拍 1 张</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span>3. 曝光与增益调节</span><span style="font-size:11px;color:var(--muted)">实时生效</span></h3>
+        <div class="field">
+          <div class="field-top">
+            <span id="expLabel">曝光时间（16 – 1,000,000 us）</span>
+            <input id="expNum" type="number" min="16" max="1000000" step="100" value="10000">
+          </div>
+          <input id="expSlider" type="range" min="100" max="100000" step="100" value="10000">
+          <div class="presets">
+            <button class="mini" onclick="setExpPreset(2000)">2ms</button>
+            <button class="mini" onclick="setExpPreset(5000)">5ms</button>
+            <button class="mini" onclick="setExpPreset(10000)">10ms</button>
+            <button class="mini" onclick="setExpPreset(20000)">20ms</button>
+            <button class="mini" onclick="setExpPreset(50000)">50ms</button>
+            <button class="mini" onclick="setExpPreset(100000)">100ms</button>
+          </div>
+        </div>
+
+        <div class="field" style="margin-top:4px;">
+          <div class="field-top">
+            <span id="gainLabel">增益 Gain（1.0 – 32.0）</span>
+            <input id="gainNum" type="number" min="1.0" max="32.0" step="0.1" value="1.0">
+          </div>
+          <input id="gainSlider" type="range" min="1.0" max="32.0" step="0.1" value="1.0">
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span>4. ViMo X 接入提示</span></h3>
+        <div class="kv">
+          1. 打开 ViMo X → <b>设置 → MCP → 添加服务器</b><br>
+          2. 名称填 <b>huaray-camera</b>，URL 粘贴顶部地址，<b>Token 留空</b><br>
+          3. 在对话输入 <b>/huaray-snap</b>，窗口顶部会自动弹出确认栏，边看画面边决定要不要拍、怎么拍
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div id="modal" class="modal" onclick="this.style.display='none'">
+    <img id="modalImg" alt="抓拍大图">
+  </div>
+
+  <script>
+    const BASE_TITLE = '华睿工业相机实时预览与交互拍图 · ViMo X MCP';
+    const mcpUrlEl = document.getElementById('mcpUrl');
+    mcpUrlEl.textContent = `${location.origin}/mcp`;
+
+    let autoRunning = false;
+    let streamAttached = false;
+    let paramTimer = null;
+    let lastHistoryCount = -1;
+    let backendInitialized = false;
+    let activeReqId = null;
+    let interactiveMode = 'single';
+    let lastNotifiedReqId = null;
+    let toastTimer = null;
+
+    function showErr(msg) {
+      const box = document.getElementById('errBox');
+      if (msg) { box.textContent = msg; box.style.display = 'block'; }
+      else { box.style.display = 'none'; }
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3200);
+    }
+
+    function playNotifyBeep() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const now = ctx.currentTime;
+        [660, 880].forEach((freq, i) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = freq;
+          gain.gain.setValueAtTime(0.06, now + i * 0.11);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.11 + 0.10);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + i * 0.11);
+          osc.stop(now + i * 0.11 + 0.10);
+        });
+      } catch {}
+    }
+
+    async function postJson(url, body = {}) {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function copyMcp() {
+      navigator.clipboard?.writeText(mcpUrlEl.textContent);
+      showToast('已复制 MCP 地址：' + mcpUrlEl.textContent);
+    }
+
+    function onBackendChange() {
+      refreshDevices();
+    }
+
+    async function refreshDevices() {
+      try {
+        const backend = document.getElementById('backendSelect').value;
+        const res = await fetch('/api/devices?backend=' + encodeURIComponent(backend));
+        const data = await res.json();
+        const sel = document.getElementById('devSelect');
+        sel.innerHTML = '<option value="">自动选择第一台设备</option>';
+        for (const d of (data.devices || [])) {
+          const opt = document.createElement('option');
+          opt.value = d.serial;
+          opt.textContent = `${d.model} · ${d.serial} (${d.ip || d.transport})`;
+          sel.appendChild(opt);
+        }
+        if (data.error) showErr(data.error); else showErr('');
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function connectCam() {
+      try {
+        showErr('');
+        const backend = document.getElementById('backendSelect').value;
+        const serial = document.getElementById('devSelect').value || null;
+        const st = await postJson('/api/connect', { backend, serial });
+        applyStatus(st);
+        showToast('相机连接成功');
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function disconnectCam() {
+      try {
+        const st = await postJson('/api/disconnect');
+        applyStatus(st);
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function toggleAuto() {
+      try {
+        showErr('');
+        const interval = parseFloat(document.getElementById('intervalNum').value) || 2.0;
+        const st = await postJson('/api/capture/config', { auto_capture: !autoRunning, interval_sec: interval });
+        applyStatus(st);
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function snapNow() {
+      try {
+        showErr('');
+        const data = await postJson('/api/capture/snap');
+        applyStatus(data.status);
+        await refreshHistory();
+      } catch (e) { showErr(e.message); }
+    }
+
+    /* Interactive Capture Confirmation Controls */
+    function selectInteractiveMode(mode) {
+      interactiveMode = mode;
+      document.getElementById('modeSingle').classList.toggle('selected', mode === 'single');
+      document.getElementById('modeInterval').classList.toggle('selected', mode === 'interval');
+      document.getElementById('modeLatest').classList.toggle('selected', mode === 'latest');
+      document.getElementById('burstOpts').classList.toggle('show', mode === 'interval');
+    }
+
+    function renderInteractive(req) {
+      const bar = document.getElementById('interactiveBar');
+      if (!req) {
+        if (activeReqId) {
+          activeReqId = null;
+          document.title = BASE_TITLE;
+        }
+        bar.className = 'interactive-bar';
+        return;
+      }
+
+      const isNew = req.request_id !== activeReqId;
+      activeReqId = req.request_id;
+      bar.className = 'interactive-bar active' + (req.status === 'capturing' ? ' capturing' : '');
+      document.getElementById('ibarPrompt').textContent = req.prompt || '请调整画面后决定拍摄方式';
+      document.getElementById('ibarMeta').textContent = `ID: ${req.request_id} · ${req.created_at}`;
+
+      if (isNew) {
+        selectInteractiveMode(req.default_mode || 'single');
+        document.getElementById('ibarCount').value = Math.max(2, Math.min(6, req.default_count || 3));
+        document.getElementById('ibarInterval').value = req.default_interval_sec || 2.0;
+        document.getElementById('ibarNote').value = '';
+        if (req.request_id !== lastNotifiedReqId) {
+          lastNotifiedReqId = req.request_id;
+          playNotifyBeep();
+          try { window.focus(); } catch {}
+        }
+      }
+
+      const pendingControls = document.getElementById('ibarPendingControls');
+      const pendingBottom = document.getElementById('ibarPendingBottom');
+      const progressWrap = document.getElementById('ibarProgress');
+      const pill = document.getElementById('ibarPill');
+      const heading = document.getElementById('ibarHeading');
+
+      if (req.status === 'capturing') {
+        document.title = `【连拍中 ${req.progress_done}/${req.progress_total}】华睿相机工作台`;
+        pill.textContent = '拍摄中';
+        pill.className = 'pill-live warn';
+        heading.textContent = '正在执行拍摄并准备回传给 ViMo X（期间可继续移动工件）';
+        pendingControls.style.display = 'none';
+        pendingBottom.style.display = 'none';
+        progressWrap.classList.add('show');
+        const total = Math.max(1, req.progress_total || 1);
+        const pct = Math.round((req.progress_done / total) * 100);
+        document.getElementById('ibarProgressText').textContent = `已拍 ${req.progress_done} / ${total} 帧`;
+        document.getElementById('ibarProgressFill').style.width = `${pct}%`;
+      } else {
+        document.title = '【待确认拍摄】华睿相机工作台';
+        pill.textContent = 'AI 请求拍图';
+        pill.className = 'pill-live';
+        heading.textContent = '请边看画面边调整工件与曝光，确认后将立刻回传 AI';
+        pendingControls.style.display = 'flex';
+        pendingBottom.style.display = 'flex';
+        progressWrap.classList.remove('show');
+      }
+    }
+
+    async function confirmInteractive() {
+      if (!activeReqId) return;
+      try {
+        showErr('');
+        const count = interactiveMode === 'interval' ? (parseInt(document.getElementById('ibarCount').value, 10) || 3) : 1;
+        const interval_sec = parseFloat(document.getElementById('ibarInterval').value) || 2.0;
+        const note = document.getElementById('ibarNote').value.trim();
+        const data = await postJson('/api/interactive/confirm', {
+          request_id: activeReqId,
+          mode: interactiveMode,
+          count,
+          interval_sec,
+          note
+        });
+        renderInteractive(data.request);
+        if (interactiveMode !== 'interval') {
+          showToast('已确认拍摄，正在回传图像给 ViMo X...');
+        }
+      } catch (e) { showErr(e.message); }
+    }
+
+    async function cancelInteractive() {
+      if (!activeReqId) return;
+      try {
+        showErr('');
+        const note = document.getElementById('ibarNote').value.trim();
+        await postJson('/api/interactive/cancel', { request_id: activeReqId, note });
+        renderInteractive(null);
+        showToast('已取消本次拍摄并通知 ViMo X');
+      } catch (e) { showErr(e.message); }
+    }
+
+    document.addEventListener('keydown', e => {
+      if (!activeReqId) return;
+      if (e.key === 'Escape') {
+        cancelInteractive();
+      } else if (e.key === 'Enter' && (e.ctrlKey || document.activeElement?.tagName !== 'INPUT')) {
+        confirmInteractive();
+      }
+    });
+
+    /* Exposure & Gain Live Controls */
+    function scheduleParams() {
+      clearTimeout(paramTimer);
+      paramTimer = setTimeout(async () => {
+        try {
+          const exp = parseFloat(document.getElementById('expNum').value);
+          const gain = parseFloat(document.getElementById('gainNum').value);
+          const st = await postJson('/api/params', { exposure_us: exp, gain });
+          applyStatus(st, false);
+        } catch (e) { showErr(e.message); }
+      }, 140);
+    }
+
+    function setExpPreset(val) {
+      document.getElementById('expNum').value = val;
+      document.getElementById('expSlider').value = Math.min(100000, val);
+      scheduleParams();
+    }
+
+    document.getElementById('expSlider').addEventListener('input', e => {
+      document.getElementById('expNum').value = e.target.value;
+      scheduleParams();
+    });
+    document.getElementById('expNum').addEventListener('change', e => {
+      const slider = document.getElementById('expSlider');
+      slider.value = Math.min(Number(slider.max), Math.max(Number(slider.min), Number(e.target.value) || 10000));
+      scheduleParams();
+    });
+    document.getElementById('gainSlider').addEventListener('input', e => {
+      document.getElementById('gainNum').value = e.target.value;
+      scheduleParams();
+    });
+    document.getElementById('gainNum').addEventListener('change', e => {
+      const slider = document.getElementById('gainSlider');
+      slider.value = Math.min(Number(slider.max), Math.max(Number(slider.min), Number(e.target.value) || 1));
+      scheduleParams();
+    });
+    document.getElementById('intervalSlider').addEventListener('input', e => {
+      document.getElementById('intervalNum').value = e.target.value;
+      postJson('/api/capture/config', { interval_sec: parseFloat(e.target.value) }).catch(() => {});
+    });
+    document.getElementById('intervalNum').addEventListener('change', e => {
+      document.getElementById('intervalSlider').value = Math.min(30, Math.max(0.5, Number(e.target.value) || 2));
+      postJson('/api/capture/config', { interval_sec: parseFloat(e.target.value) }).catch(() => {});
+    });
+
+    function applyStatus(st, syncInputs = true) {
+      if (!backendInitialized && st.backend) {
+        document.getElementById('backendSelect').value = st.backend;
+        backendInitialized = true;
+        refreshDevices();
+      }
+
+      const dot = document.getElementById('statusDot');
+      dot.classList.toggle('on', !!st.connected);
+      const dev = st.device || {};
+      document.getElementById('devBadge').textContent = st.connected
+        ? `${dev.model || '已连接'} (${dev.serial || ''})`
+        : '未连接';
+      document.getElementById('devMeta').innerHTML =
+        `型号：<b>${dev.model || '-'}</b><br>序列号：<b>${dev.serial || '-'}</b> ｜ 接口：<b>${dev.ip || dev.transport || '-'}</b>`;
+
+      document.getElementById('hudFps').textContent = (st.preview_fps ?? 0).toFixed(1);
+      document.getElementById('hudExp').textContent = Math.round(st.exposure_us ?? 10000);
+      document.getElementById('hudGain').textContent = Number(st.gain ?? 1.0).toFixed(1);
+      document.getElementById('capCount').textContent = st.total_captured ?? 0;
+
+      // Sync dynamic hardware ranges
+      if (Array.isArray(st.exposure_range) && st.exposure_range.length === 2) {
+        const [emin, emax] = st.exposure_range;
+        document.getElementById('expLabel').textContent = `曝光时间（${Math.round(emin)} – ${Math.round(emax).toLocaleString()} us）`;
+        document.getElementById('expNum').min = emin;
+        document.getElementById('expNum').max = emax;
+        document.getElementById('expSlider').min = Math.max(emin, 100);
+        document.getElementById('expSlider').max = Math.min(emax, 100000);
+      }
+      if (Array.isArray(st.gain_range) && st.gain_range.length === 2) {
+        const [gmin, gmax] = st.gain_range;
+        document.getElementById('gainLabel').textContent = `增益 Gain（${gmin.toFixed(1)} – ${gmax.toFixed(1)}）`;
+        document.getElementById('gainNum').min = gmin;
+        document.getElementById('gainNum').max = gmax;
+        document.getElementById('gainSlider').min = gmin;
+        document.getElementById('gainSlider').max = gmax;
+      }
+
+      autoRunning = !!st.auto_capture;
+      document.getElementById('hudAuto').textContent = autoRunning ? `每 ${st.interval_sec}s` : '暂停';
+      document.getElementById('autoTag').textContent = autoRunning ? `运行中 (${st.interval_sec}s)` : '已停止';
+      const btnAuto = document.getElementById('btnAuto');
+      btnAuto.textContent = autoRunning ? '暂停连续抓拍' : '开始连续抓拍';
+      btnAuto.className = autoRunning ? 'danger' : 'ok';
+
+      if (syncInputs && document.activeElement?.tagName !== 'INPUT') {
+        document.getElementById('expNum').value = Math.round(st.exposure_us ?? 10000);
+        document.getElementById('expSlider').value = Math.min(Number(document.getElementById('expSlider').max), Math.round(st.exposure_us ?? 10000));
+        document.getElementById('gainNum').value = Number(st.gain ?? 1.0).toFixed(1);
+        document.getElementById('gainSlider').value = Number(st.gain ?? 1.0).toFixed(1);
+        document.getElementById('intervalNum').value = st.interval_sec ?? 2.0;
+        document.getElementById('intervalSlider').value = Math.min(30, st.interval_sec ?? 2.0);
+      }
+
+      const img = document.getElementById('liveImg');
+      const empty = document.getElementById('emptyHint');
+      if (st.connected) {
+        if (!streamAttached) {
+          img.src = '/api/stream?t=' + Date.now();
+          streamAttached = true;
+        }
+        img.style.display = 'block';
+        empty.style.display = 'none';
+      } else {
+        if (streamAttached) {
+          img.src = '';
+          streamAttached = false;
+        }
+        img.style.display = 'none';
+        empty.style.display = 'block';
+      }
+
+      renderInteractive(st.active_interactive || null);
+      if (st.last_error) showErr(st.last_error);
+    }
+
+    async function refreshHistory() {
+      const res = await fetch('/api/history');
+      const data = await res.json();
+      const box = document.getElementById('thumbs');
+      box.innerHTML = '';
+      for (const item of (data.items || [])) {
+        const div = document.createElement('div');
+        div.className = 'thumb';
+        div.title = `#${item.frame_id} ${item.timestamp}\n${item.file_path}`;
+        div.innerHTML = `<img src="${item.image_url}" alt="frame ${item.frame_id}"><span>#${item.frame_id} ${item.timestamp.slice(11, 19)}</span>`;
+        div.onclick = () => {
+          document.getElementById('modalImg').src = item.image_url;
+          document.getElementById('modal').style.display = 'flex';
+        };
+        box.appendChild(div);
+      }
+    }
+
+    async function poll() {
+      try {
+        const res = await fetch('/api/status?ui=1');
+        const st = await res.json();
+        const hadActive = !!activeReqId;
+        applyStatus(st);
+        if (hadActive && !st.active_interactive && (st.total_captured ?? 0) !== lastHistoryCount) {
+          showToast('拍摄完成，图像已回传给 ViMo X');
+        }
+        if ((st.total_captured ?? 0) !== lastHistoryCount) {
+          lastHistoryCount = st.total_captured ?? 0;
+          await refreshHistory();
+        }
+      } catch {}
+    }
+
+    poll();
+    setInterval(poll, 500);
+  </script>
+</body>
+</html>

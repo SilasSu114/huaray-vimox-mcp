@@ -1,0 +1,6 @@
+# Core dependencies (server.py uses Python stdlib for HTTP & Streamable HTTP MCP)
+numpy>=1.24.0
+pillow>=10.0.0
+
+# Optional: uncomment to enable generic USB/built-in webcam mode (--webcam)
+# opencv-python>=4.8.0

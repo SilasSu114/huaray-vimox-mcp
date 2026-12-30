@@ -1,0 +1,1884 @@
+"""Huaray Industrial Camera MCP Server & Live Preview Workbench for ViMo X.
+
+Features:
+- Streamable HTTP MCP endpoint (http://127.0.0.1:8765/mcp) natively compatible with
+  ViMo X ("Settings -> MCP -> Add Server", empty Bearer Token) and DeepSeek Harness.
+- Single-owner camera worker thread providing both ~10 FPS MV Viewer-style MJPEG live
+  preview and fixed-interval continuous capture without handle contention.
+- Interactive capture confirmation popup (Edge/Chrome standalone --app window):
+  AI requests a capture -> live preview window pops up -> user adjusts workpiece,
+  exposure, and gain live, then decides whether to shoot, single vs interval burst
+  (1-6 frames), or cancel -> images return directly to the vision model.
+- Supports three explicit backends:
+  1. huaray  : Huaray / iRAYPLE IMV GigE & USB3 industrial cameras (auto-discovers
+               MVSDKmd.dll and queries hardware ExposureTime / Gain ranges dynamically;
+               safely skips ExposureAuto on models without auto-exposure support).
+  2. webcam  : Generic USB / built-in webcam when opencv-python is installed.
+  3. sim     : Explicit software simulator (--sim) for hardware-free testing.
+- Resilient disk storage: retries transient Windows PermissionError locks (e.g. File
+  Explorer preview) and keeps in-memory frame buffers so MCP never aborts on disk lock.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import collections
+import glob
+import io
+import json
+import math
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+import webbrowser
+import zlib
+from dataclasses import dataclass, field
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+try:
+    from PIL import Image, ImageDraw
+
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
+try:
+    import cv2  # type: ignore
+
+    HAS_CV2 = True
+except Exception:
+    HAS_CV2 = False
+
+
+VERSION = "1.0.0"
+BASE_DIR = Path(__file__).resolve().parent
+UI_PATH = BASE_DIR / "ui.html"
+CAPTURE_DIR = BASE_DIR / "captures"
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+DEFAULT_EXPOSURE_US = 10000.0
+DEFAULT_GAIN = 1.0
+DEFAULT_INTERVAL_SEC = 2.0
+DEFAULT_EXPOSURE_RANGE = (16.0, 1_000_000.0)
+DEFAULT_GAIN_RANGE = (1.0, 32.0)
+INTERVAL_MIN_SEC = 0.5
+INTERVAL_MAX_SEC = 60.0
+MAX_HISTORY = 50
+PREVIEW_LOOP_SEC = 0.10  # ~10 FPS live preview
+MCP_MAX_WAIT_SEC = 45.0  # Stay safely below ViMo X's 60s MCP tool timeout
+INTERACTIVE_MAX_COUNT = 6
+
+
+# =============================================================================
+# Image Encoding & Resilient Disk Write
+# =============================================================================
+
+
+def _encode_png_pure(rgb: np.ndarray) -> bytes:
+    """Pure-Python PNG fallback when neither Pillow nor OpenCV is installed."""
+    h, w, _ = rgb.shape
+    raw = b"".join(b"\x00" + rgb[y].tobytes() for y in range(h))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw, 4))
+        + chunk(b"IEND", b"")
+    )
+
+
+def encode_image(rgb: np.ndarray, max_side: int | None = None, quality: int = 85) -> tuple[bytes, str, str, int, int]:
+    """Encode HxWx3 uint8 RGB array to JPEG (preferred) or PNG. Returns (bytes, mime, ext, w, h)."""
+    arr = np.ascontiguousarray(rgb, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if HAS_PIL:
+        img = Image.fromarray(arr, mode="RGB")
+        if max_side and max(w, h) > max_side:
+            scale = max_side / float(max(w, h))
+            nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            img = img.resize((nw, nh), Image.Resampling.BILINEAR)
+            w, h = nw, nh
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        return buf.getvalue(), "image/jpeg", ".jpg", w, h
+    if HAS_CV2:
+        if max_side and max(w, h) > max_side:
+            scale = max_side / float(max(w, h))
+            nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            arr = cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA)
+            w, h = nw, nh
+        bgr = arr[:, :, ::-1]
+        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if ok:
+            return enc.tobytes(), "image/jpeg", ".jpg", w, h
+    if max_side and max(w, h) > max_side:
+        step = max(2, int(math.ceil(max(w, h) / float(max_side))))
+        arr = np.ascontiguousarray(arr[::step, ::step, :])
+        h, w = arr.shape[:2]
+    return _encode_png_pure(arr), "image/png", ".png", w, h
+
+
+def _write_bytes_resilient(target: Path, data: bytes, retries: int = 3) -> tuple[str | None, str | None]:
+    """Atomically write bytes with retry backoff to tolerate Windows Explorer/AV file locks.
+
+    Returns (saved_path_or_none, warning_or_none).
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        tmp = target.parent / f".tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+            return str(target), None
+        except OSError as exc:
+            last_exc = exc
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            time.sleep(0.03 * (attempt + 1))
+
+    # Fallback: write to a distinct filename if the target name was locked
+    alt = target.with_name(f"{target.stem}_{uuid.uuid4().hex[:4]}{target.suffix}")
+    try:
+        alt.write_bytes(data)
+        return str(alt), None
+    except OSError as exc:
+        last_exc = exc
+        return None, f"磁盘保存受限（已保留内存帧供 AI 使用）：{last_exc}"
+
+
+def _write_latest_best_effort(directory: Path, ext: str, data: bytes) -> None:
+    """Best-effort update of latest.jpg/png; silently skipped if locked by File Explorer."""
+    target = directory / f"latest{ext}"
+    tmp = directory / f".tmp_latest_{uuid.uuid4().hex[:6]}"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+# =============================================================================
+# Standalone Popup Window Launcher (Edge / Chrome --app mode -> Browser fallback)
+# =============================================================================
+
+
+def _find_app_browser() -> str | None:
+    """Find Edge or Chrome executable for standalone --app floating window mode."""
+    if sys.platform == "win32":
+        candidates = [
+            os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+        ]
+        for path in candidates:
+            if path and Path(path).is_file():
+                return path
+    for cmd in ("msedge", "google-chrome", "chromium", "chromium-browser"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return None
+
+
+def launch_preview_window(url: str, app_mode: bool = True) -> dict[str, Any]:
+    """Open the live preview workbench in a standalone browser app window (or default browser)."""
+    if app_mode:
+        browser = _find_app_browser()
+        if browser:
+            try:
+                cmd = [
+                    browser,
+                    f"--app={url}",
+                    "--window-size=1280,820",
+                    "--new-window",
+                ]
+                kwargs: dict[str, Any] = {
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                }
+                if sys.platform == "win32":
+                    kwargs["creationflags"] = (
+                        getattr(subprocess, "DETACHED_PROCESS", 0)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    )
+                subprocess.Popen(cmd, **kwargs)
+                return {"opened": True, "mode": "app_window", "browser": Path(browser).name, "url": url}
+            except Exception:
+                pass
+    try:
+        webbrowser.open(url)
+        return {"opened": True, "mode": "default_browser", "url": url}
+    except Exception as exc:
+        return {"opened": False, "mode": "failed", "error": str(exc), "url": url}
+
+
+# =============================================================================
+# Huaray SDK & Adapter Auto-Discovery (Zero Hardcoded Lab Paths/Serials)
+# =============================================================================
+
+
+def _locate_huaray_sdk_dll() -> str | None:
+    """Auto-locate MVSDKmd.dll (Application\\x64 preferred over Runtime\\x64)."""
+    env_candidates = [
+        os.environ.get("VIMOX_HUARAY_SDK_PATH", "").strip(),
+        os.environ.get("HUARAY_SDK_PATH", "").strip(),
+    ]
+    drive_candidates: list[str] = []
+    for drive in ("C:", "D:", "E:"):
+        drive_candidates.extend(
+            [
+                rf"{drive}\Program Files\HuarayTech\MV Viewer\Application\x64\MVSDKmd.dll",
+                rf"{drive}\Program Files\HuarayTech\MV Viewer\Runtime\x64\MVSDKmd.dll",
+                rf"{drive}\Program Files (x86)\HuarayTech\MV Viewer\Application\x64\MVSDKmd.dll",
+            ]
+        )
+    for path in [*env_candidates, *drive_candidates]:
+        if path and Path(path).is_file():
+            return path
+    return None
+
+
+def _locate_huaray_adapter_backend() -> Path | None:
+    """Auto-locate the Huaray Python adapter (HUARAY_BACKEND_DIR, local dir, or ViMo X projects)."""
+    candidates: list[Path] = []
+    env_backend = os.environ.get("HUARAY_BACKEND_DIR", "").strip()
+    if env_backend:
+        candidates.append(Path(env_backend))
+    candidates.append(BASE_DIR)
+    candidates.append(BASE_DIR / "backend")
+
+    search_roots: list[Path] = []
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        search_roots.append(Path(appdata) / "ViMo X" / "vimox" / "projects")
+    home_roaming = Path.home() / "AppData" / "Roaming" / "ViMo X" / "vimox" / "projects"
+    if home_roaming not in search_roots:
+        search_roots.append(home_roaming)
+
+    for root in search_roots:
+        if root.is_dir():
+            for match in glob.glob(str(root / "*" / "source" / "software" / "backend")):
+                candidates.append(Path(match))
+
+    for backend in candidates:
+        if (backend / "app" / "services" / "camera" / "huaray" / "huaray_camera.py").is_file():
+            return backend
+        if (backend / "huaray" / "huaray_camera.py").is_file():
+            return backend
+    return None
+
+
+def _load_huaray_module() -> tuple[Any, str]:
+    """Load HuarayCamera module and configure VIMOX_HUARAY_SDK_PATH + DLL search directory."""
+    dll_path = _locate_huaray_sdk_dll()
+    if dll_path:
+        os.environ["VIMOX_HUARAY_SDK_PATH"] = dll_path
+        dll_dir = str(Path(dll_path).parent)
+        if dll_dir not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = dll_dir + os.pathsep + os.environ.get("PATH", "")
+        if hasattr(os, "add_dll_directory"):
+            try:
+                os.add_dll_directory(dll_dir)
+            except OSError:
+                pass
+
+    backend = _locate_huaray_adapter_backend()
+    if backend is None:
+        raise RuntimeError(
+            "未找到华睿 Python 适配模块（app/services/camera/huaray）。"
+            "请确认本机已安装 Huaray MV Viewer 并在 ViMo X 工程中启用过华睿相机模块，"
+            "或通过环境变量 HUARAY_BACKEND_DIR 指定适配层目录（无华睿相机时可使用 --webcam 或 --sim 模式）。"
+        )
+    if str(backend) not in sys.path:
+        sys.path.insert(0, str(backend))
+
+    if (backend / "app" / "services" / "camera" / "huaray" / "huaray_camera.py").is_file():
+        from app.services.camera import huaray as mod  # type: ignore
+    else:
+        import huaray as mod  # type: ignore
+
+    # Runtime safety wrapper: skip ExposureAuto on Huaray models that only support manual exposure
+    orig_apply = getattr(mod.HuarayCamera, "_apply_to_device", None)
+    if orig_apply is not None and not getattr(mod.HuarayCamera, "_vimox_patched_exposure_auto", False):
+        sdk = mod.huaray_camera.sdk
+
+        def _safe_set_enum(handle: Any, feature_name: str, symbol: str) -> None:
+            try:
+                sdk._orig_set_enum_symbol(handle, feature_name, symbol)
+            except sdk.HuaraySdkError:
+                if feature_name == "ExposureAuto" and not sdk.feature_access(handle, "ExposureAuto").get("available", True):
+                    return
+                raise
+
+        if not hasattr(sdk, "_orig_set_enum_symbol"):
+            sdk._orig_set_enum_symbol = sdk.set_enum_symbol
+            sdk.set_enum_symbol = _safe_set_enum
+        mod.HuarayCamera._vimox_patched_exposure_auto = True
+
+    return mod, dll_path or "(未检测到 MVSDKmd.dll)"
+
+
+def _probe_huaray_ranges(mod: Any, cam: Any) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Dynamically probe hardware ExposureTime and Gain min/max ranges for any Huaray model."""
+    exp_range = DEFAULT_EXPOSURE_RANGE
+    gain_range = DEFAULT_GAIN_RANGE
+    handle = getattr(cam, "_handle", None)
+    sdk = getattr(getattr(mod, "huaray_camera", None), "sdk", None)
+    if handle is None or sdk is None or not hasattr(sdk, "feature_range"):
+        return exp_range, gain_range
+
+    for fname in ("ExposureTime", "ExposureTimeAbs"):
+        try:
+            rng = sdk.feature_range(handle, fname)
+            if isinstance(rng, (tuple, list)) and len(rng) >= 2 and float(rng[1]) > float(rng[0]):
+                exp_range = (float(rng[0]), float(rng[1]))
+                break
+            if isinstance(rng, dict) and "min" in rng and "max" in rng and float(rng["max"]) > float(rng["min"]):
+                exp_range = (float(rng["min"]), float(rng["max"]))
+                break
+        except Exception:
+            continue
+
+    for fname in ("Gain", "GainRaw"):
+        try:
+            rng = sdk.feature_range(handle, fname)
+            if isinstance(rng, (tuple, list)) and len(rng) >= 2 and float(rng[1]) > float(rng[0]):
+                gain_range = (float(rng[0]), float(rng[1]))
+                break
+            if isinstance(rng, dict) and "min" in rng and "max" in rng and float(rng["max"]) > float(rng["min"]):
+                gain_range = (float(rng["min"]), float(rng["max"]))
+                break
+        except Exception:
+            continue
+
+    return exp_range, gain_range
+
+
+# =============================================================================
+# Optional USB Webcam & Explicit Software Simulator Backends
+# =============================================================================
+
+
+class WebcamCamera:
+    """Optional generic USB/built-in webcam backend (requires opencv-python)."""
+
+    def __init__(self, index: int = 0) -> None:
+        self.index = int(index)
+        self._cap: Any = None
+        self.exposure_us = DEFAULT_EXPOSURE_US
+        self.gain = DEFAULT_GAIN
+
+    def open(self, exposure_us: float, gain: float) -> dict[str, Any]:
+        if not HAS_CV2:
+            raise RuntimeError("使用普通 USB 摄像头需要安装 opencv-python（执行：pip install opencv-python）。")
+        backend = getattr(cv2, "CAP_DSHOW", 0) if sys.platform == "win32" else 0
+        cap = cv2.VideoCapture(self.index, backend) if backend else cv2.VideoCapture(self.index)
+        if not cap or not cap.isOpened():
+            if cap:
+                cap.release()
+            raise RuntimeError(f"无法打开 USB 摄像头 #{self.index}，请检查摄像头连接或是否被其他程序占用。")
+        self._cap = cap
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        self.apply_params(exposure_us, gain)
+        return {
+            "model": f"USB Webcam #{self.index} ({w}x{h})" if w and h else f"USB Webcam #{self.index}",
+            "serial": f"WEBCAM-{self.index}",
+            "ip": "local",
+            "transport": "UVC/DirectShow",
+        }
+
+    def apply_params(self, exposure_us: float, gain: float) -> None:
+        self.exposure_us = exposure_us
+        self.gain = gain
+        if self._cap is not None and HAS_CV2:
+            try:
+                # Best-effort UVC gain/exposure hint (ignored cleanly if driver unsupported)
+                self._cap.set(cv2.CAP_PROP_GAIN, float(gain))
+            except Exception:
+                pass
+
+    def capture_rgb(self) -> np.ndarray:
+        if self._cap is None:
+            raise RuntimeError("USB 摄像头尚未连接。")
+        ok, frame = self._cap.read()
+        if not ok or frame is None:
+            raise RuntimeError("从 USB 摄像头读取画面失败。")
+        return np.ascontiguousarray(frame[:, :, ::-1], dtype=np.uint8)
+
+    def close(self) -> None:
+        cap, self._cap = self._cap, None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+
+class SimulatedCamera:
+    """Explicit --sim software camera for hardware-free UI & MCP testing."""
+
+    def __init__(self) -> None:
+        self.exposure_us = DEFAULT_EXPOSURE_US
+        self.gain = DEFAULT_GAIN
+        self._seq = 0
+
+    def open(self, exposure_us: float, gain: float) -> dict[str, Any]:
+        self.exposure_us = exposure_us
+        self.gain = gain
+        return {
+            "model": "SIM-IMV-Demo (仿真测试模式)",
+            "serial": "SIM-0001",
+            "ip": "127.0.0.1",
+            "transport": "Simulator",
+        }
+
+    def apply_params(self, exposure_us: float, gain: float) -> None:
+        self.exposure_us = exposure_us
+        self.gain = gain
+
+    def capture_rgb(self) -> np.ndarray:
+        self._seq += 1
+        w, h = 960, 720
+        brightness = min(1.8, max(0.35, (self.exposure_us / 10000.0) ** 0.35 * (self.gain ** 0.25)))
+        bg_val = int(min(220, max(20, 34 * brightness)))
+        arr = np.full((h, w, 3), bg_val, dtype=np.uint8)
+
+        # Moving industrial coin cell workpiece with periodic scratch defect
+        cx = int(480 + 140 * math.sin(time.time() * 0.9))
+        cy = int(360 + 60 * math.cos(time.time() * 0.7))
+        yy, xx = np.ogrid[:h, :w]
+        dist2 = (xx - cx) ** 2 + (yy - cy) ** 2
+        outer = dist2 <= 115**2
+        inner = dist2 <= 96**2
+        arr[outer] = np.clip(np.array([150, 155, 165]) * brightness, 0, 255).astype(np.uint8)
+        arr[inner] = np.clip(np.array([205, 210, 218]) * brightness, 0, 255).astype(np.uint8)
+
+        has_defect = (self._seq // 18) % 2 == 1
+        if has_defect:
+            for t in range(-55, 56):
+                px = cx + t
+                py = cy + int(t * 0.35)
+                arr[max(0, py - 3) : min(h, py + 4), max(0, px - 2) : min(w, px + 3)] = [210, 45, 45]
+
+        if HAS_PIL:
+            img = Image.fromarray(arr, mode="RGB")
+            draw = ImageDraw.Draw(img)
+            ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+            status = "DEFECT (Simulated Scratch)" if has_defect else "OK (Simulated Normal)"
+            draw.rectangle([16, 16, 560, 108], fill=(15, 20, 28))
+            draw.text((28, 26), f"SIM CAMERA | Frame #{self._seq} | {ts}", fill=(120, 235, 175))
+            draw.text((28, 52), f"Exp: {self.exposure_us:.0f} us | Gain: {self.gain:.1f} | {status}", fill=(235, 240, 248))
+            draw.text((28, 78), "CR2032 3V  +  (Demo Workpiece)", fill=(180, 195, 215))
+            draw.text((cx - 42, cy - 10), "CR2032 3V", fill=(55, 62, 72))
+            arr = np.array(img, dtype=np.uint8)
+        return arr
+
+    def close(self) -> None:
+        pass
+
+
+# =============================================================================
+# Data Models
+# =============================================================================
+
+
+@dataclass
+class CapturedFrame:
+    frame_id: int
+    timestamp: str
+    unix_ts: float
+    trigger_reason: str  # "interval" | "manual" | "mcp_snap" | "interactive"
+    width: int
+    height: int
+    exposure_us: float
+    gain: float
+    file_path: str
+    mime_type: str
+    mcp_bytes: bytes
+    mcp_mime: str
+    mcp_width: int
+    mcp_height: int
+    save_warning: str | None = None
+
+    def to_meta(self) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "frame_id": self.frame_id,
+            "timestamp": self.timestamp,
+            "trigger_reason": self.trigger_reason,
+            "width": self.width,
+            "height": self.height,
+            "exposure_us": self.exposure_us,
+            "gain": self.gain,
+            "file_path": self.file_path,
+            "image_url": f"/api/captures/{self.frame_id}",
+        }
+        if self.save_warning:
+            meta["save_warning"] = self.save_warning
+        return meta
+
+
+@dataclass
+class InteractiveCaptureRequest:
+    request_id: str
+    prompt: str
+    default_mode: str = "single"  # "single" | "interval" | "latest"
+    default_count: int = 1
+    default_interval_sec: float = 2.0
+    status: str = "pending"  # "pending" | "capturing" | "completed" | "cancelled" | "failed" | "superseded"
+    chosen_mode: str | None = None
+    chosen_count: int = 1
+    chosen_interval_sec: float = 2.0
+    user_note: str = ""
+    progress_done: int = 0
+    progress_total: int = 0
+    error: str | None = None
+    frames: list[CapturedFrame] = field(default_factory=list)
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def to_public(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "prompt": self.prompt,
+            "default_mode": self.default_mode,
+            "default_count": self.default_count,
+            "default_interval_sec": self.default_interval_sec,
+            "status": self.status,
+            "chosen_mode": self.chosen_mode,
+            "chosen_count": self.chosen_count,
+            "chosen_interval_sec": self.chosen_interval_sec,
+            "user_note": self.user_note,
+            "progress_done": self.progress_done,
+            "progress_total": self.progress_total,
+            "error": self.error,
+            "frame_ids": [f.frame_id for f in self.frames],
+            "created_at": datetime.fromtimestamp(self.created_at).strftime("%H:%M:%S"),
+        }
+
+
+# =============================================================================
+# Core Camera & Interactive Capture Service
+# =============================================================================
+
+
+class CameraService:
+    """Thread-safe camera manager + live MJPEG preview + fixed-interval & interactive capture."""
+
+    def __init__(
+        self,
+        backend: str = "huaray",
+        preferred_serial: str | None = None,
+        webcam_index: int = 0,
+        ui_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}/",
+        allow_popup: bool = True,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._capture_cond = threading.Condition(self._lock)
+        self._interactive_cond = threading.Condition(self._lock)
+
+        self._backend = backend if backend in ("huaray", "webcam", "sim") else "huaray"
+        self._preferred_serial = preferred_serial
+        self._webcam_index = int(webcam_index)
+        self._ui_url = ui_url.rstrip("/") + "/"
+        self._allow_popup = bool(allow_popup)
+
+        self._huaray_mod: Any = None
+        self._sdk_dll: str = _locate_huaray_sdk_dll() or ""
+        self._camera: Any = None
+        self._connected = False
+        self._device_info: dict[str, Any] = {}
+        self._last_error: str | None = None
+
+        self._exposure_range = DEFAULT_EXPOSURE_RANGE
+        self._gain_range = DEFAULT_GAIN_RANGE
+        self._exposure_us = DEFAULT_EXPOSURE_US
+        self._gain = DEFAULT_GAIN
+        self._interval_sec = DEFAULT_INTERVAL_SEC
+        self._auto_capture = False
+        self._last_auto_ts = 0.0
+
+        self._preview_jpeg: bytes | None = None
+        self._preview_mime = "image/jpeg"
+        self._preview_seq = 0
+        self._preview_fps = 0.0
+
+        self._capture_seq = 0
+        self._history: collections.deque[CapturedFrame] = collections.deque(maxlen=MAX_HISTORY)
+
+        # Interactive popup capture state
+        self._last_ui_heartbeat = 0.0
+        self._interactive_requests: dict[str, InteractiveCaptureRequest] = {}
+        self._active_interactive_id: str | None = None
+
+        self._stop_event = threading.Event()
+        self._worker = threading.Thread(target=self._run_loop, name="camera-worker", daemon=True)
+
+        CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+        self._worker.start()
+
+    def set_ui_url(self, ui_url: str) -> None:
+        with self._lock:
+            self._ui_url = ui_url.rstrip("/") + "/"
+
+    def note_ui_heartbeat(self) -> None:
+        self._last_ui_heartbeat = time.monotonic()
+
+    def is_ui_active(self, stale_sec: float = 3.5) -> bool:
+        return (time.monotonic() - self._last_ui_heartbeat) <= stale_sec
+
+    def _clamp_params(self, exposure_us: float, gain: float) -> tuple[float, float]:
+        emin, emax = self._exposure_range
+        gmin, gmax = self._gain_range
+        exp = max(emin, min(emax, float(exposure_us)))
+        g = round(max(gmin, min(gmax, float(gain))), 2)
+        return exp, g
+
+    def list_devices(self, backend: str | None = None) -> list[dict[str, Any]]:
+        target_backend = backend or self._backend
+        if target_backend == "sim":
+            return [
+                {
+                    "index": 0,
+                    "backend": "sim",
+                    "model": "SIM-IMV-Demo (仿真测试模式)",
+                    "serial": "SIM-0001",
+                    "ip": "127.0.0.1",
+                    "transport": "Simulator",
+                }
+            ]
+        if target_backend == "webcam":
+            if not HAS_CV2:
+                raise RuntimeError("枚举普通 USB 摄像头需要 opencv-python（pip install opencv-python）。")
+            return [
+                {
+                    "index": self._webcam_index,
+                    "backend": "webcam",
+                    "model": f"USB Webcam #{self._webcam_index}",
+                    "serial": f"WEBCAM-{self._webcam_index}",
+                    "ip": "local",
+                    "transport": "UVC/DirectShow",
+                }
+            ]
+        mod, dll = _load_huaray_module()
+        self._huaray_mod = mod
+        self._sdk_dll = dll
+        return [
+            {
+                "index": d.index,
+                "backend": "huaray",
+                "model": d.model,
+                "serial": d.serial,
+                "ip": d.ip,
+                "transport": d.transport,
+            }
+            for d in mod.list_huaray_devices()
+        ]
+
+    def connect(
+        self,
+        serial: str | None = None,
+        simulate: bool | None = None,
+        backend: str | None = None,
+        webcam_index: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if backend in ("huaray", "webcam", "sim"):
+                self._backend = backend
+            elif simulate is not None:
+                self._backend = "sim" if simulate else "huaray"
+            if webcam_index is not None:
+                self._webcam_index = int(webcam_index)
+
+            self._disconnect_locked()
+            target_serial = serial or self._preferred_serial
+
+            if self._backend == "sim":
+                self._exposure_range = DEFAULT_EXPOSURE_RANGE
+                self._gain_range = DEFAULT_GAIN_RANGE
+                self._exposure_us, self._gain = self._clamp_params(self._exposure_us, self._gain)
+                cam = SimulatedCamera()
+                info = cam.open(self._exposure_us, self._gain)
+                self._camera = cam
+                self._device_info = info
+                self._connected = True
+                self._last_error = None
+                return self.status()
+
+            if self._backend == "webcam":
+                try:
+                    self._exposure_range = DEFAULT_EXPOSURE_RANGE
+                    self._gain_range = DEFAULT_GAIN_RANGE
+                    cam = WebcamCamera(index=self._webcam_index)
+                    info = cam.open(self._exposure_us, self._gain)
+                    self._camera = cam
+                    self._device_info = info
+                    self._connected = True
+                    self._last_error = None
+                    return self.status()
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    self._connected = False
+                    self._camera = None
+                    raise RuntimeError(self._last_error) from exc
+
+            # Real Huaray IMV camera
+            try:
+                mod, dll = _load_huaray_module()
+                self._huaray_mod = mod
+                self._sdk_dll = dll
+                devices = mod.list_huaray_devices()
+                if not devices:
+                    raise RuntimeError("未枚举到华睿工业相机。请检查相机供电与网线/USB 连接，并确认已关闭 MV Viewer。")
+                chosen = devices[0]
+                if target_serial:
+                    for d in devices:
+                        if d.serial == target_serial:
+                            chosen = d
+                            break
+                cam = mod.HuarayCamera()
+                exp_init, gain_init = self._clamp_params(self._exposure_us, self._gain)
+                params = mod.CameraParams(
+                    exposure_us=exp_init,
+                    gain=gain_init,
+                    trigger_mode="software",
+                    extra={"timeout_ms": 2000},
+                )
+                cam.open(serial=chosen.serial, params=params)
+                self._exposure_range, self._gain_range = _probe_huaray_ranges(mod, cam)
+                try:
+                    cur = cam.get_current_params()
+                    self._exposure_us = float(cur.exposure_us)
+                    self._gain = float(cur.gain)
+                except Exception:
+                    self._exposure_us, self._gain = exp_init, gain_init
+                self._camera = cam
+                self._device_info = {
+                    "model": chosen.model,
+                    "serial": chosen.serial,
+                    "ip": chosen.ip,
+                    "transport": chosen.transport,
+                }
+                self._connected = True
+                self._last_error = None
+            except Exception as exc:
+                self._last_error = str(exc)
+                self._connected = False
+                self._camera = None
+                raise RuntimeError(self._last_error) from exc
+            return self.status()
+
+    def _disconnect_locked(self) -> None:
+        self._auto_capture = False
+        self._connected = False
+        cam, self._camera = self._camera, None
+        if cam is not None:
+            try:
+                cam.close()
+            except Exception:
+                pass
+        self._device_info = {}
+
+    def disconnect(self) -> dict[str, Any]:
+        with self._lock:
+            self._disconnect_locked()
+            self._last_error = None
+            return self.status()
+
+    def set_params(self, exposure_us: float | None = None, gain: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            new_exp = self._exposure_us if exposure_us is None else float(exposure_us)
+            new_gain = self._gain if gain is None else float(gain)
+            new_exp, new_gain = self._clamp_params(new_exp, new_gain)
+
+            if self._connected and self._camera is not None:
+                try:
+                    if self._backend in ("sim", "webcam"):
+                        self._camera.apply_params(new_exp, new_gain)
+                    else:
+                        params = self._huaray_mod.CameraParams(
+                            exposure_us=new_exp,
+                            gain=new_gain,
+                            trigger_mode="software",
+                            extra={"timeout_ms": 2000},
+                        )
+                        self._camera.apply_params(params)
+                        cur = self._camera.get_current_params()
+                        new_exp = float(cur.exposure_us)
+                        new_gain = float(cur.gain)
+                    self._last_error = None
+                except Exception as exc:
+                    self._last_error = f"设置相机参数失败：{exc}"
+                    raise RuntimeError(self._last_error) from exc
+
+            self._exposure_us = new_exp
+            self._gain = new_gain
+            return self.status()
+
+    def configure_capture(self, auto_capture: bool | None = None, interval_sec: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            if interval_sec is not None:
+                self._interval_sec = round(max(INTERVAL_MIN_SEC, min(INTERVAL_MAX_SEC, float(interval_sec))), 2)
+            if auto_capture is not None:
+                if auto_capture and not self._connected:
+                    raise RuntimeError("相机尚未连接，请先连接相机后再开启连续抓拍。")
+                self._auto_capture = bool(auto_capture)
+                if self._auto_capture:
+                    self._last_auto_ts = 0.0
+            return self.status()
+
+    def _grab_rgb_locked(self) -> np.ndarray:
+        if not self._connected or self._camera is None:
+            raise RuntimeError("相机未连接。")
+        if self._backend in ("sim", "webcam"):
+            return self._camera.capture_rgb()
+        res = self._camera.capture_frame("rgb8")
+        return res.image
+
+    def _save_captured_frame_locked(self, rgb: np.ndarray, reason: str) -> CapturedFrame:
+        self._capture_seq += 1
+        fid = self._capture_seq
+        now = time.time()
+        ts_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        file_ts = datetime.fromtimestamp(now).strftime("%Y%m%d_%H%M%S_%f")[:-3]
+
+        full_bytes, full_mime, ext, orig_w, orig_h = encode_image(rgb, max_side=None, quality=92)
+        mcp_bytes, mcp_mime, _, mcp_w, mcp_h = encode_image(rgb, max_side=1280, quality=85)
+
+        target_path = CAPTURE_DIR / f"frame_{fid:05d}_{file_ts}{ext}"
+        saved_path, save_warn = _write_bytes_resilient(target_path, full_bytes)
+        _write_latest_best_effort(CAPTURE_DIR, ext, full_bytes)
+
+        if len(self._history) == MAX_HISTORY:
+            oldest = self._history[0]
+            if oldest.file_path and not oldest.file_path.startswith("("):
+                try:
+                    Path(oldest.file_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        item = CapturedFrame(
+            frame_id=fid,
+            timestamp=ts_str,
+            unix_ts=now,
+            trigger_reason=reason,
+            width=orig_w,
+            height=orig_h,
+            exposure_us=self._exposure_us,
+            gain=self._gain,
+            file_path=saved_path or "(内存缓存，磁盘写入暂被占用)",
+            mime_type=full_mime,
+            mcp_bytes=mcp_bytes,
+            mcp_mime=mcp_mime,
+            mcp_width=mcp_w,
+            mcp_height=mcp_h,
+            save_warning=save_warn,
+        )
+        self._history.append(item)
+        self._capture_cond.notify_all()
+        return item
+
+    def snap_now(self, reason: str = "manual") -> CapturedFrame:
+        with self._lock:
+            if not self._connected:
+                self.connect()
+            rgb = self._grab_rgb_locked()
+            prev_bytes, prev_mime, _, _, _ = encode_image(rgb, max_side=960, quality=75)
+            self._preview_jpeg = prev_bytes
+            self._preview_mime = prev_mime
+            self._preview_seq += 1
+            return self._save_captured_frame_locked(rgb, reason)
+
+    def get_latest_frame(self, auto_snap_if_empty: bool = True) -> CapturedFrame:
+        with self._lock:
+            if self._history:
+                return self._history[-1]
+            if not auto_snap_if_empty:
+                raise RuntimeError("当前尚无已抓拍图像，请先开启连续抓拍或执行单帧抓拍。")
+            return self.snap_now(reason="mcp_snap")
+
+    def get_recent_frames(self, count: int = 3) -> list[CapturedFrame]:
+        count = max(1, min(INTERACTIVE_MAX_COUNT, int(count)))
+        with self._lock:
+            if not self._history and self._connected:
+                self.snap_now(reason="mcp_snap")
+            return list(self._history)[-count:]
+
+    def wait_next_frame(self, after_frame_id: int | None = None, timeout_sec: float = 15.0) -> CapturedFrame:
+        timeout_sec = max(1.0, min(MCP_MAX_WAIT_SEC, float(timeout_sec)))
+        deadline = time.monotonic() + timeout_sec
+        with self._lock:
+            if not self._connected:
+                raise RuntimeError("相机尚未连接，请先调用 camera_connect 或在预览窗连接相机。")
+            target_after = self._capture_seq if after_frame_id is None else int(after_frame_id)
+            if not self._auto_capture:
+                wait_s = min(timeout_sec, self._interval_sec)
+                self._capture_cond.wait(timeout=wait_s)
+                if self._history and self._history[-1].frame_id > target_after:
+                    return self._history[-1]
+                return self.snap_now(reason="mcp_snap")
+
+            while True:
+                if self._history and self._history[-1].frame_id > target_after:
+                    return self._history[-1]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"等待下一帧超时（{timeout_sec:.1f}s），请检查相机连接和抓拍间隔设置。")
+                self._capture_cond.wait(timeout=remaining)
+
+    # -------------------------------------------------------------------------
+    # Interactive Capture Confirmation Popup Engine
+    # -------------------------------------------------------------------------
+
+    def open_preview(self, query: str = "") -> dict[str, Any]:
+        url = self._ui_url + (f"?{query}" if query else "")
+        if not self._allow_popup:
+            return {"opened": False, "mode": "suppressed", "url": url}
+        return launch_preview_window(url, app_mode=True)
+
+    def create_interactive_request(
+        self,
+        prompt: str = "",
+        default_mode: str = "single",
+        default_count: int = 1,
+        default_interval_sec: float = 2.0,
+        auto_popup: bool = True,
+        force_popup: bool = False,
+    ) -> tuple[InteractiveCaptureRequest, dict[str, Any]]:
+        mode = default_mode if default_mode in ("single", "interval", "latest") else "single"
+        count = max(1, min(INTERACTIVE_MAX_COUNT, int(default_count)))
+        interval = round(max(0.5, min(15.0, float(default_interval_sec))), 2)
+        if mode == "interval" and count < 2:
+            count = 3
+
+        req_id = uuid.uuid4().hex[:8]
+        req = InteractiveCaptureRequest(
+            request_id=req_id,
+            prompt=(prompt or "AI 请求获取实时画面，请调整好工件与曝光后选择拍摄方式并确认").strip(),
+            default_mode=mode,
+            default_count=count,
+            default_interval_sec=interval,
+        )
+
+        with self._lock:
+            # Mark any previous pending request as superseded so only one decision bar shows
+            if self._active_interactive_id:
+                prev = self._interactive_requests.get(self._active_interactive_id)
+                if prev and prev.status == "pending":
+                    prev.status = "superseded"
+                    prev.updated_at = time.time()
+            self._interactive_requests[req_id] = req
+            self._active_interactive_id = req_id
+            # Keep memory bounded
+            if len(self._interactive_requests) > 30:
+                oldest_key = next(iter(self._interactive_requests))
+                if oldest_key != req_id:
+                    self._interactive_requests.pop(oldest_key, None)
+            self._interactive_cond.notify_all()
+            ui_active = self.is_ui_active()
+
+        popup_info: dict[str, Any] = {"opened": False, "mode": "already_open" if ui_active else "skipped", "url": self._ui_url}
+        if auto_popup and (force_popup or not ui_active):
+            popup_info = self.open_preview(query=f"capture_req={req_id}")
+        return req, popup_info
+
+    def get_active_interactive(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not self._active_interactive_id:
+                return None
+            req = self._interactive_requests.get(self._active_interactive_id)
+            if not req or req.status not in ("pending", "capturing"):
+                return None
+            return req.to_public()
+
+    def confirm_interactive(
+        self,
+        request_id: str,
+        mode: str = "single",
+        count: int = 1,
+        interval_sec: float = 2.0,
+        note: str = "",
+    ) -> dict[str, Any]:
+        chosen_mode = mode if mode in ("single", "interval", "latest") else "single"
+        chosen_count = max(1, min(INTERACTIVE_MAX_COUNT, int(count)))
+        chosen_interval = round(max(0.5, min(15.0, float(interval_sec))), 2)
+        if chosen_mode == "single":
+            chosen_count = 1
+        elif chosen_mode == "latest":
+            chosen_count = 1
+
+        with self._lock:
+            req = self._interactive_requests.get(request_id)
+            if req is None:
+                raise KeyError(f"未找到拍摄请求：{request_id}")
+            if req.status != "pending":
+                raise RuntimeError(f"该拍摄请求当前状态为 {req.status}，无法重复确认。")
+            req.status = "capturing"
+            req.chosen_mode = chosen_mode
+            req.chosen_count = chosen_count
+            req.chosen_interval_sec = chosen_interval
+            req.user_note = (note or "").strip()
+            req.progress_done = 0
+            req.progress_total = chosen_count
+            req.updated_at = time.time()
+            self._interactive_cond.notify_all()
+            snapshot = req.to_public()
+
+        # Run capture asynchronously so the browser button never hangs and live preview keeps flowing
+        threading.Thread(
+            target=self._execute_interactive_capture,
+            args=(request_id,),
+            name=f"interactive-cap-{request_id}",
+            daemon=True,
+        ).start()
+        return snapshot
+
+    def _execute_interactive_capture(self, request_id: str) -> None:
+        with self._lock:
+            req = self._interactive_requests.get(request_id)
+            if req is None:
+                return
+            mode = req.chosen_mode or "single"
+            count = req.chosen_count
+            interval = req.chosen_interval_sec
+
+        captured: list[CapturedFrame] = []
+        try:
+            if mode == "latest":
+                frame = self.get_latest_frame(auto_snap_if_empty=True)
+                captured.append(frame)
+                with self._lock:
+                    req.progress_done = 1
+                    req.updated_at = time.time()
+            else:
+                for idx in range(count):
+                    # Allow user to cancel mid-burst
+                    with self._lock:
+                        if req.status == "cancelled":
+                            return
+                    frame = self.snap_now(reason="interactive")
+                    captured.append(frame)
+                    with self._lock:
+                        req.progress_done = idx + 1
+                        req.frames = list(captured)
+                        req.updated_at = time.time()
+                    if idx + 1 < count:
+                        # Wait without holding camera lock so live preview stays ~10 FPS
+                        end_t = time.monotonic() + interval
+                        while time.monotonic() < end_t:
+                            if self._stop_event.is_set():
+                                return
+                            with self._lock:
+                                if req.status == "cancelled":
+                                    return
+                            time.sleep(min(0.1, max(0.01, end_t - time.monotonic())))
+
+            with self._lock:
+                if req.status != "cancelled":
+                    req.frames = captured
+                    req.status = "completed"
+                    req.updated_at = time.time()
+                self._interactive_cond.notify_all()
+        except Exception as exc:
+            with self._lock:
+                req.error = str(exc)
+                req.status = "failed"
+                req.updated_at = time.time()
+                self._interactive_cond.notify_all()
+
+    def cancel_interactive(self, request_id: str, note: str = "") -> dict[str, Any]:
+        with self._lock:
+            req = self._interactive_requests.get(request_id)
+            if req is None:
+                raise KeyError(f"未找到拍摄请求：{request_id}")
+            if req.status in ("pending", "capturing"):
+                req.status = "cancelled"
+                if note:
+                    req.user_note = note.strip()
+                req.updated_at = time.time()
+                self._interactive_cond.notify_all()
+            return req.to_public()
+
+    def wait_interactive_result(self, request_id: str, timeout_sec: float = MCP_MAX_WAIT_SEC) -> InteractiveCaptureRequest:
+        wait_limit = max(1.0, min(MCP_MAX_WAIT_SEC, float(timeout_sec)))
+        deadline = time.monotonic() + wait_limit
+        with self._lock:
+            req = self._interactive_requests.get(request_id)
+            if req is None:
+                raise KeyError(f"未找到拍摄请求：{request_id}")
+            while req.status in ("pending", "capturing"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._interactive_cond.wait(timeout=remaining)
+            return req
+
+    # -------------------------------------------------------------------------
+    # Status, History & Preview Worker
+    # -------------------------------------------------------------------------
+
+    def get_capture_by_id(self, frame_id: int) -> CapturedFrame | None:
+        with self._lock:
+            for item in self._history:
+                if item.frame_id == frame_id:
+                    return item
+            return None
+
+    def get_preview_frame(self) -> tuple[bytes | None, str, int]:
+        with self._lock:
+            return self._preview_jpeg, self._preview_mime, self._preview_seq
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            latest = self._history[-1].to_meta() if self._history else None
+            active_req = None
+            if self._active_interactive_id:
+                r = self._interactive_requests.get(self._active_interactive_id)
+                if r and r.status in ("pending", "capturing"):
+                    active_req = r.to_public()
+            return {
+                "version": VERSION,
+                "connected": self._connected,
+                "backend": self._backend,
+                "simulate": self._backend == "sim",
+                "has_pillow": HAS_PIL,
+                "has_opencv": HAS_CV2,
+                "device": dict(self._device_info),
+                "sdk_dll": self._sdk_dll,
+                "exposure_us": self._exposure_us,
+                "exposure_range": [self._exposure_range[0], self._exposure_range[1]],
+                "gain": self._gain,
+                "gain_range": [self._gain_range[0], self._gain_range[1]],
+                "auto_capture": self._auto_capture,
+                "interval_sec": self._interval_sec,
+                "interval_range": [INTERVAL_MIN_SEC, INTERVAL_MAX_SEC],
+                "preview_fps": round(self._preview_fps, 1),
+                "total_captured": self._capture_seq,
+                "history_count": len(self._history),
+                "capture_dir": str(CAPTURE_DIR),
+                "ui_url": self._ui_url,
+                "ui_active": self.is_ui_active(),
+                "latest_frame": latest,
+                "active_interactive": active_req,
+                "last_error": self._last_error,
+            }
+
+    def history_meta(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._history)[-max(1, min(MAX_HISTORY, limit)) :]
+            return [item.to_meta() for item in reversed(items)]
+
+    def _run_loop(self) -> None:
+        last_fps_ts = time.monotonic()
+        fps_frames = 0
+        while not self._stop_event.is_set():
+            t0 = time.monotonic()
+            with self._lock:
+                if self._connected and self._camera is not None:
+                    try:
+                        rgb = self._grab_rgb_locked()
+                        prev_bytes, prev_mime, _, _, _ = encode_image(rgb, max_side=960, quality=72)
+                        self._preview_jpeg = prev_bytes
+                        self._preview_mime = prev_mime
+                        self._preview_seq += 1
+                        fps_frames += 1
+
+                        now_mono = time.monotonic()
+                        if now_mono - last_fps_ts >= 1.0:
+                            self._preview_fps = fps_frames / (now_mono - last_fps_ts)
+                            fps_frames = 0
+                            last_fps_ts = now_mono
+
+                        if self._auto_capture and (now_mono - self._last_auto_ts >= self._interval_sec):
+                            frame = self._save_captured_frame_locked(rgb, reason="interval")
+                            self._last_auto_ts = now_mono
+                            self._last_error = frame.save_warning
+                        else:
+                            self._last_error = None
+                    except Exception as exc:
+                        self._last_error = f"采图异常：{exc}"
+            elapsed = time.monotonic() - t0
+            sleep_for = max(0.02, PREVIEW_LOOP_SEC - elapsed)
+            self._stop_event.wait(sleep_for)
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        self._worker.join(timeout=2.0)
+        self.disconnect()
+
+
+# =============================================================================
+# Streamable HTTP MCP Protocol Implementation
+# =============================================================================
+
+MCP_TOOLS = [
+    {
+        "name": "camera_status",
+        "description": "获取相机连接状态、当前后端（huaray/webcam/sim）、型号/IP、硬件曝光与增益合法范围、固定间隔抓拍状态及最新帧信息。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "camera_connect",
+        "description": "连接或断开相机。默认连接真实华睿工业相机（backend='huaray'）；仅在无华睿相机时可显式指定 backend='webcam' 或 backend='sim'。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["connect", "disconnect"], "default": "connect"},
+                "backend": {"type": "string", "enum": ["huaray", "webcam", "sim"], "description": "相机后端：huaray（华睿真机）、webcam（普通USB摄像头）、sim（仿真测试）"},
+                "serial": {"type": "string", "description": "可选，指定华睿相机序列号；留空自动选择第一台"},
+                "webcam_index": {"type": "integer", "minimum": 0, "default": 0, "description": "可选，USB 摄像头编号（默认 0）"},
+                "simulate": {"type": "boolean", "description": "兼容参数：设为 true 等同于 backend='sim'"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "camera_set_params",
+        "description": "热更新相机手动曝光时间（微秒）与增益，自动适配当前相机的合法范围（可先用 camera_status 查看 exposure_range 与 gain_range）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "exposure_us": {"type": "number", "minimum": 1, "description": "曝光时间（微秒），例如 10000 表示 10ms"},
+                "gain": {"type": "number", "minimum": 0.1, "description": "增益值（多数华睿相机从 1.0 起步，请勿传 0）"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "open_preview_window",
+        "description": "在本地弹出独立的实时预览与调参窗口（Edge/Chrome 独立窗口或默认浏览器），方便用户直接观察画面和拖动滑块。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "capture_interactive",
+        "description": (
+            "弹出/激活实时预览确认窗口，让用户边看画面边实时决定要不要拍、怎么拍（单张 / 自定义间隔连拍 1-6 张 / 复用最新帧，或取消拍摄），"
+            "用户点击确认后立刻将拍到的图像回传给当前视觉模型识别。单次最多阻塞 45 秒以兼容 ViMo X 超时限制；"
+            "若返回 waiting/capturing 状态，请用返回的 request_id 调用 capture_interactive_poll 继续等待。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "展示给用户的简短拍摄说明，例如：请对准待检工件正面，调好曝光后确认拍摄"},
+                "default_mode": {"type": "string", "enum": ["single", "interval", "latest"], "default": "single", "description": "弹窗默认选中的拍摄模式"},
+                "default_count": {"type": "integer", "minimum": 1, "maximum": 6, "default": 1, "description": "连拍模式默认张数（1-6）"},
+                "default_interval_sec": {"type": "number", "minimum": 0.5, "maximum": 15, "default": 2.0, "description": "连拍模式默认间隔秒数（0.5-15）"},
+                "timeout_sec": {"type": "number", "minimum": 5, "maximum": 45, "default": 45, "description": "单次等待上限（秒，最大 45）"},
+                "auto_popup": {"type": "boolean", "default": True, "description": "预览窗未打开时自动弹出独立窗口"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "capture_interactive_poll",
+        "description": "继续等待用户尚未点完确认（或正在连拍中）的 capture_interactive 请求，拿到确认后的实拍图像返回给视觉模型。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "request_id": {"type": "string", "description": "capture_interactive 返回的 request_id"},
+                "timeout_sec": {"type": "number", "minimum": 5, "maximum": 45, "default": 45, "description": "继续等待的秒数（最大 45）"},
+            },
+            "required": ["request_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "capture_control",
+        "description": "直接控制固定间隔连续抓拍（start 开启 / stop 暂停）或不弹窗立即单帧抓拍（snap）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["start", "stop", "snap"]},
+                "interval_sec": {"type": "number", "minimum": INTERVAL_MIN_SEC, "maximum": INTERVAL_MAX_SEC, "description": "固定抓拍间隔（秒），范围 0.5-60"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_latest_frame",
+        "description": "不弹窗直接获取最新一帧抓拍图像并返回给视觉模型；若尚未抓拍则自动现拍一帧。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "wait_next_capture",
+        "description": "等待下一次固定间隔连续抓拍产出新帧并返回图像，适合持续监测动态画面变化。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "after_frame_id": {"type": "integer", "description": "上次已识别的 frame_id，传入后严格等待更新的帧"},
+                "timeout_sec": {"type": "number", "minimum": 1, "maximum": 45, "default": 15, "description": "最长等待秒数（最大 45 秒）"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_recent_frames",
+        "description": "一次获取最近多张连续抓拍图像（1-6 张），用于对比前后画面变化或批量识别。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "minimum": 1, "maximum": 6, "default": 3, "description": "拉取最近帧数（1-6）"},
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _frame_to_mcp_content(frame: CapturedFrame) -> list[dict[str, Any]]:
+    meta_text = json.dumps(frame.to_meta(), ensure_ascii=False, indent=2)
+    b64 = base64.b64encode(frame.mcp_bytes).decode("ascii")
+    return [
+        {
+            "type": "text",
+            "text": (
+                f"已获取相机抓拍帧 #{frame.frame_id}（{frame.timestamp}，原图 {frame.width}x{frame.height}，"
+                f"曝光 {frame.exposure_us:.0f}us / 增益 {frame.gain:.2f}，保存位置：{frame.file_path}）：\n{meta_text}"
+            ),
+        },
+        {
+            "type": "image",
+            "data": b64,
+            "mimeType": frame.mcp_mime,
+        },
+    ]
+
+
+def _interactive_to_mcp_content(req: InteractiveCaptureRequest, popup_info: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    if req.status == "completed":
+        mode_label = {"single": "单张拍摄", "interval": f"间隔连拍（每 {req.chosen_interval_sec}s 共 {len(req.frames)} 张）", "latest": "复用最新帧"}.get(
+            req.chosen_mode or "single", req.chosen_mode or "single"
+        )
+        header = f"用户已在实时预览窗口确认拍摄（方式：{mode_label}，request_id={req.request_id}）"
+        if req.user_note:
+            header += f"\n用户备注：{req.user_note}"
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": header}]
+        for f in req.frames:
+            blocks.extend(_frame_to_mcp_content(f))
+        return blocks
+
+    if req.status == "cancelled":
+        msg = f"用户已在实时预览窗口取消本次拍摄（request_id={req.request_id}）。"
+        if req.user_note:
+            msg += f" 备注：{req.user_note}"
+        msg += " 请尊重用户取消操作，不要擅自强制抓拍，询问用户下一步安排。"
+        return [{"type": "text", "text": msg}]
+
+    if req.status == "superseded":
+        return [{"type": "text", "text": f"拍摄请求 {req.request_id} 已被更新的请求替代。"}]
+
+    if req.status == "failed":
+        raise RuntimeError(f"交互拍摄执行失败：{req.error or '未知错误'}")
+
+    # Still pending or capturing after 45s wait window
+    payload = {
+        "status": "waiting" if req.status == "pending" else "capturing",
+        "request_id": req.request_id,
+        "progress": f"{req.progress_done}/{req.progress_total}" if req.status == "capturing" else "等待用户在预览窗口点击确认或取消",
+        "popup": popup_info or {},
+        "next_action": f"请调用 capture_interactive_poll(request_id='{req.request_id}') 继续等待用户操作完成，不要将此视为错误。",
+    }
+    return [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]
+
+
+class McpDispatcher:
+    def __init__(self, camera_service: CameraService) -> None:
+        self.cam = camera_service
+        self.sessions: set[str] = set()
+
+    def handle_rpc(self, payload: dict[str, Any], session_id: str | None) -> tuple[int, dict[str, str], dict[str, Any] | None]:
+        method = payload.get("method")
+        req_id = payload.get("id")
+        params = payload.get("params") or {}
+
+        if req_id is None:
+            return HTTPStatus.ACCEPTED, {}, None
+
+        if method == "initialize":
+            new_sid = session_id or uuid.uuid4().hex
+            self.sessions.add(new_sid)
+            client_ver = params.get("protocolVersion") or "2025-03-26"
+            return (
+                HTTPStatus.OK,
+                {"Mcp-Session-Id": new_sid},
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": client_ver,
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": {"name": "huaray-vimox-mcp", "version": VERSION},
+                        "instructions": (
+                            "华睿工业相机实时预览与动态抓拍 MCP 服务。"
+                            "推荐优先调用 capture_interactive 弹出实时确认窗口，让用户调整工件与参数后决定是否拍摄及拍摄方式；"
+                            "若用户要求直接不弹窗抓拍或连续监测，可调用 capture_control、get_latest_frame、wait_next_capture 或 get_recent_frames；"
+                            "调用 camera_set_params 调节手动曝光和增益。"
+                        ),
+                    },
+                },
+            )
+
+        if method == "ping":
+            return HTTPStatus.OK, {}, {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "tools/list":
+            return HTTPStatus.OK, {}, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+
+        if method == "tools/call":
+            tool_name = params.get("name", "")
+            args = params.get("arguments") or {}
+            try:
+                content = self._call_tool(tool_name, args)
+                return (
+                    HTTPStatus.OK,
+                    {},
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": False}},
+                )
+            except Exception as exc:
+                return (
+                    HTTPStatus.OK,
+                    {},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"content": [{"type": "text", "text": f"工具执行失败：{exc}"}], "isError": True},
+                    },
+                )
+
+        return (
+            HTTPStatus.OK,
+            {},
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            },
+        )
+
+    def _call_tool(self, name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
+        if name == "camera_status":
+            return [{"type": "text", "text": json.dumps(self.cam.status(), ensure_ascii=False, indent=2)}]
+
+        if name == "camera_connect":
+            action = args.get("action", "connect")
+            if action == "disconnect":
+                st = self.cam.disconnect()
+            else:
+                st = self.cam.connect(
+                    serial=args.get("serial"),
+                    simulate=args.get("simulate"),
+                    backend=args.get("backend"),
+                    webcam_index=args.get("webcam_index"),
+                )
+            return [{"type": "text", "text": json.dumps(st, ensure_ascii=False, indent=2)}]
+
+        if name == "camera_set_params":
+            st = self.cam.set_params(exposure_us=args.get("exposure_us"), gain=args.get("gain"))
+            return [{"type": "text", "text": json.dumps(st, ensure_ascii=False, indent=2)}]
+
+        if name == "open_preview_window":
+            info = self.cam.open_preview()
+            return [{"type": "text", "text": json.dumps(info, ensure_ascii=False, indent=2)}]
+
+        if name == "capture_interactive":
+            req, popup_info = self.cam.create_interactive_request(
+                prompt=args.get("prompt", ""),
+                default_mode=args.get("default_mode", "single"),
+                default_count=args.get("default_count", 1),
+                default_interval_sec=args.get("default_interval_sec", 2.0),
+                auto_popup=args.get("auto_popup", True),
+            )
+            done_req = self.cam.wait_interactive_result(
+                req.request_id,
+                timeout_sec=args.get("timeout_sec", MCP_MAX_WAIT_SEC),
+            )
+            return _interactive_to_mcp_content(done_req, popup_info)
+
+        if name == "capture_interactive_poll":
+            request_id = str(args.get("request_id", "")).strip()
+            if not request_id:
+                raise ValueError("缺少必填参数 request_id")
+            done_req = self.cam.wait_interactive_result(
+                request_id,
+                timeout_sec=args.get("timeout_sec", MCP_MAX_WAIT_SEC),
+            )
+            return _interactive_to_mcp_content(done_req)
+
+        if name == "capture_control":
+            action = args.get("action")
+            if action == "snap":
+                frame = self.cam.snap_now(reason="mcp_snap")
+                return _frame_to_mcp_content(frame)
+            if action == "start":
+                st = self.cam.configure_capture(auto_capture=True, interval_sec=args.get("interval_sec"))
+                return [{"type": "text", "text": "已开启固定间隔连续抓拍：\n" + json.dumps(st, ensure_ascii=False, indent=2)}]
+            if action == "stop":
+                st = self.cam.configure_capture(auto_capture=False, interval_sec=args.get("interval_sec"))
+                return [{"type": "text", "text": "已暂停固定间隔连续抓拍：\n" + json.dumps(st, ensure_ascii=False, indent=2)}]
+            raise ValueError(f"不支持的 action：{action}")
+
+        if name == "get_latest_frame":
+            frame = self.cam.get_latest_frame(auto_snap_if_empty=True)
+            return _frame_to_mcp_content(frame)
+
+        if name == "wait_next_capture":
+            frame = self.cam.wait_next_frame(
+                after_frame_id=args.get("after_frame_id"),
+                timeout_sec=args.get("timeout_sec", 15.0),
+            )
+            return _frame_to_mcp_content(frame)
+
+        if name == "get_recent_frames":
+            frames = self.cam.get_recent_frames(count=args.get("count", 3))
+            if not frames:
+                return [{"type": "text", "text": "暂无抓拍图像，请先连接相机并抓拍。"}]
+            blocks: list[dict[str, Any]] = [
+                {"type": "text", "text": f"共返回最近 {len(frames)} 帧抓拍图像（按时间先后顺序）："}
+            ]
+            for f in frames:
+                blocks.extend(_frame_to_mcp_content(f))
+            return blocks
+
+        raise ValueError(f"未知工具：{name}")
+
+
+# =============================================================================
+# HTTP Server (Web UI + REST API + Streamable HTTP MCP)
+# =============================================================================
+
+
+def make_handler(cam: CameraService, mcp: McpDispatcher):
+    class PluginHTTPHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            if self.path.startswith("/mcp") or self.command == "POST":
+                sys.stderr.write(f"[{datetime.now().strftime('%H:%M:%S')}] {self.command} {self.path} - {fmt % args}\n")
+
+        def _send_cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, Authorization")
+            self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+
+        def _send_json(self, code: int, data: Any, extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json_body(self) -> Any:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            if self.path.rstrip("/") == "/mcp":
+                sid = self.headers.get("Mcp-Session-Id")
+                if sid:
+                    mcp.sessions.discard(sid)
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
+            if path.rstrip("/") == "/mcp":
+                self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+                self._send_cors()
+                self.send_header("Allow", "POST, DELETE, OPTIONS")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            if path in ("/", "/index.html"):
+                html = UI_PATH.read_bytes() if UI_PATH.is_file() else b"<h1>ui.html missing</h1>"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if path == "/api/status":
+                if query.get("ui", [""])[0] == "1":
+                    cam.note_ui_heartbeat()
+                self._send_json(HTTPStatus.OK, cam.status())
+                return
+
+            if path == "/api/interactive/current":
+                cam.note_ui_heartbeat()
+                self._send_json(HTTPStatus.OK, {"request": cam.get_active_interactive()})
+                return
+
+            if path == "/api/devices":
+                backend = query.get("backend", [None])[0]
+                try:
+                    self._send_json(HTTPStatus.OK, {"devices": cam.list_devices(backend=backend)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc), "devices": []})
+                return
+
+            if path == "/api/history":
+                self._send_json(HTTPStatus.OK, {"items": cam.history_meta(limit=24)})
+                return
+
+            if path == "/api/preview.jpg":
+                data, mime, _ = cam.get_preview_frame()
+                if not data:
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            if path == "/api/stream":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                last_seq = -1
+                try:
+                    while True:
+                        data, mime, seq = cam.get_preview_frame()
+                        if data and seq != last_seq:
+                            last_seq = seq
+                            header = (
+                                b"--frame\r\n"
+                                + f"Content-Type: {mime}\r\n".encode("ascii")
+                                + f"Content-Length: {len(data)}\r\n\r\n".encode("ascii")
+                            )
+                            self.wfile.write(header + data + b"\r\n")
+                            self.wfile.flush()
+                        else:
+                            time.sleep(0.05)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
+                return
+
+            if path.startswith("/api/captures/"):
+                try:
+                    fid = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid frame_id"})
+                    return
+                item = cam.get_capture_by_id(fid)
+                if item is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "frame not found"})
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", item.mcp_mime)
+                self.send_header("Content-Length", str(len(item.mcp_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(item.mcp_bytes)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+
+            if path.rstrip("/") == "/mcp":
+                try:
+                    body = self._read_json_body()
+                except Exception as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}},
+                    )
+                    return
+                sid = self.headers.get("Mcp-Session-Id")
+                if isinstance(body, list):
+                    responses = []
+                    headers: dict[str, str] = {}
+                    for item in body:
+                        _, h, resp = mcp.handle_rpc(item, sid)
+                        headers.update(h)
+                        if resp is not None:
+                            responses.append(resp)
+                    if not responses:
+                        self.send_response(HTTPStatus.ACCEPTED)
+                        self._send_cors()
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        self._send_json(HTTPStatus.OK, responses, headers)
+                    return
+
+                code, headers, resp = mcp.handle_rpc(body, sid)
+                if resp is None:
+                    self.send_response(code)
+                    self._send_cors()
+                    for k, v in headers.items():
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send_json(code, resp, headers)
+                return
+
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"JSON 解析失败：{exc}"})
+                return
+
+            try:
+                if path == "/api/connect":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        cam.connect(
+                            serial=body.get("serial"),
+                            simulate=body.get("simulate"),
+                            backend=body.get("backend"),
+                            webcam_index=body.get("webcam_index"),
+                        ),
+                    )
+                elif path == "/api/disconnect":
+                    self._send_json(HTTPStatus.OK, cam.disconnect())
+                elif path == "/api/params":
+                    self._send_json(HTTPStatus.OK, cam.set_params(exposure_us=body.get("exposure_us"), gain=body.get("gain")))
+                elif path == "/api/capture/config":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        cam.configure_capture(auto_capture=body.get("auto_capture"), interval_sec=body.get("interval_sec")),
+                    )
+                elif path == "/api/capture/snap":
+                    item = cam.snap_now(reason="manual")
+                    self._send_json(HTTPStatus.OK, {"frame": item.to_meta(), "status": cam.status()})
+                elif path == "/api/interactive/confirm":
+                    req_id = str(body.get("request_id", "")).strip()
+                    res = cam.confirm_interactive(
+                        request_id=req_id,
+                        mode=body.get("mode", "single"),
+                        count=body.get("count", 1),
+                        interval_sec=body.get("interval_sec", 2.0),
+                        note=body.get("note", ""),
+                    )
+                    self._send_json(HTTPStatus.OK, {"request": res, "status": cam.status()})
+                elif path == "/api/interactive/cancel":
+                    req_id = str(body.get("request_id", "")).strip()
+                    res = cam.cancel_interactive(request_id=req_id, note=body.get("note", ""))
+                    self._send_json(HTTPStatus.OK, {"request": res, "status": cam.status()})
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "status": cam.status()})
+
+    return PluginHTTPHandler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Huaray Industrial Camera MCP Server for ViMo X")
+    parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--serial", default=None, help="Specify Huaray camera serial number (auto-picks first if omitted)")
+    parser.add_argument("--sim", action="store_true", help="Explicit simulator mode for hardware-free testing")
+    parser.add_argument("--webcam", action="store_true", help="Use generic USB/built-in webcam (requires opencv-python)")
+    parser.add_argument("--webcam-index", type=int, default=0, help="USB webcam device index (default: 0)")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open preview window on startup")
+    parser.add_argument("--no-popup", action="store_true", help="Disable auto-launching browser window on interactive capture")
+    parser.add_argument("--auto-start", action="store_true", help="Start fixed-interval capture automatically after connect")
+    parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SEC, help="Default capture interval in seconds")
+    args = parser.parse_args()
+
+    backend = "sim" if args.sim else ("webcam" if args.webcam else "huaray")
+    ui_url = f"http://{args.host}:{args.port}/"
+    mcp_url = f"http://{args.host}:{args.port}/mcp"
+
+    cam = CameraService(
+        backend=backend,
+        preferred_serial=args.serial,
+        webcam_index=args.webcam_index,
+        ui_url=ui_url,
+        allow_popup=not args.no_popup,
+    )
+    cam.configure_capture(interval_sec=args.interval)
+
+    try:
+        st = cam.connect(serial=args.serial, backend=backend, webcam_index=args.webcam_index)
+        print(f"[OK] Camera connected: {st['device'].get('model')} ({st['device'].get('serial')})")
+        if args.auto_start:
+            cam.configure_capture(auto_capture=True)
+            print(f"[OK] Auto interval capture enabled (every {args.interval}s)")
+    except Exception as exc:
+        print(f"[WARN] Camera not connected yet (server is ready; click Connect in UI): {exc}")
+
+    if not HAS_PIL:
+        print("[TIP] Pillow is not installed; using pure-Python PNG fallback. Run `pip install pillow` for faster JPEG encoding.")
+
+    mcp = McpDispatcher(cam)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(cam, mcp))
+
+    print("=" * 68)
+    print(f"  huaray-vimox-mcp v{VERSION} (Streamable HTTP MCP + Live Preview)")
+    print(f"  1. Live Preview UI : {ui_url}")
+    print(f"  2. ViMo X MCP URL  : {mcp_url}  (leave Bearer Token empty)")
+    print(f"  3. Capture Folder  : {CAPTURE_DIR}")
+    print("=" * 68)
+
+    if not args.no_browser:
+        threading.Timer(0.6, lambda: launch_preview_window(ui_url, app_mode=True)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down and releasing camera...")
+    finally:
+        server.server_close()
+        cam.shutdown()
+
+
+if __name__ == "__main__":
+    main()

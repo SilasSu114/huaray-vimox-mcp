@@ -1,0 +1,19 @@
+---
+name: huaray-watch
+title: 华睿相机固定间隔连续抓拍识别
+description: 开启固定间隔连续抓拍，持续获取工业相机动态画面并用 ViMo X 内置视觉模型逐帧识别元件与缺陷。
+---
+
+# 华睿相机固定间隔连续抓拍识别
+
+按以下步骤持续收集相机动态画面并用当前视觉模型逐帧分析：
+
+1. 先调用 `camera_status` 确认相机已连接；若未连接，调用 `camera_connect` 连接真实相机（不要擅自切仿真；仅用户明确说明测试仿真或 USB 摄像头时才传对应 `backend`）。
+2. 如果用户希望先预览并由自己决定连拍节奏和张数（例如“让我先看看画面再连拍”），改用 `capture_interactive(default_mode="interval", default_count=3, default_interval_sec=2.0)`，等待用户确认并按 `capture_interactive_poll` 接住所有帧后统一分析。
+3. 否则进入全自动固定间隔连续监测：
+   - 调用 `capture_control`，设置 `action="start"`，`interval_sec` 按用户指定秒数（默认 `2.0` 秒）。
+   - 按用户指定轮次（未指定默认连续识别 `3` 帧）：
+     - 第 1 帧调用 `get_latest_frame` 获取最新画面；
+     - 后续每帧调用 `wait_next_capture`，传入上一帧的 `frame_id` 作为 `after_frame_id`（`timeout_sec` 设为 `max(10, interval_sec * 3)` 且不超过 `45`）；
+     - 每收到一帧图像，立刻结合原图输出：**帧号与时间、画面主要工件状态、是否出现外观异常或位置变化、以及曝光清晰度评价**。
+4. 全部轮次完成后汇总一张简明对比表，询问用户是否继续监测、停止连续抓拍或微调曝光/增益。

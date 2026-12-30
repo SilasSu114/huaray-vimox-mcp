@@ -1,0 +1,10 @@
+# DeepSeek Harness (DSH) standalone MCP config example
+# Path on Windows: %USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml
+# Start server.py first (start-camera.bat / start-sim.bat / start-webcam.bat), then restart DSH.
+
+plugins:
+  mcp:
+    servers:
+      huaray-camera:
+        transport: streamable-http
+        url: http://127.0.0.1:8765/mcp
