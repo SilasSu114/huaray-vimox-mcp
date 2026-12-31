@@ -1,35 +1,41 @@
 # huaray-vimox-mcp
 
-> **华睿（Huaray / iRAYPLE）工业相机实时预览、交互式弹窗拍图与 Streamable HTTP MCP 工具包，开箱接入 ViMo X 与 DeepSeek Harness。**
+> **华睿（Huaray / iRAYPLE）工业相机 ViMo X 智能双模工作台（右侧嵌入式浏览器 + 置顶贴边极简小窗）、MV Viewer 零冲突自动释放与 Streamable HTTP MCP 工具包，开箱接入 ViMo X 与 DeepSeek Harness。**
 >
-> *Streamable HTTP MCP server, MV Viewer-style live preview workbench, interactive capture confirmation popup, and ViMo X slash-command skills for Huaray IMV industrial cameras.*
+> *Streamable HTTP MCP server, obsidian full-bleed camera viewfinder, smart dual-mode interactive capture (ViMo X embedded Browser + right-docked pinned mini-window), automatic MV Viewer hardware release, and ViMo X slash-command skills for Huaray IMV industrial cameras.*
 
 ---
 
-## 它解决什么问题
+## 核心特性（v1.3.0）
 
-在 ViMo X 里调工业相机做视觉检测时，常见痛点有三个：
-1. **相机独占冲突**：开着 MV Viewer 看画面，代码就抢不到相机；关了 MV Viewer 又看不到实时画面。
-2. **盲拍不好用**：AI 直接在后台抓拍时，工件还没放正、曝光还没调好就拍完了。
-3. **反复切工具**：调曝光、连拍存图、把图喂给 ViMo X 视觉模型，来回折腾很慢。
-
-`huaray-vimox-mcp` 用一个零框架的本地 Python 服务把这三件事串起来：
-- **单句柄同时预览 + 抓拍**：本地提供 MV Viewer 风格的实时预览台（~10 FPS MJPEG）、曝光/增益滑块、**纯硬件优先白平衡**（华睿原生 `BalanceWhiteAuto` 连续/单次白平衡，对齐 MV Viewer 色彩）以及一键**去灰通透**开关。
-- **换件自动截屏（默认「变动静止即拍」）**：画面发生变动（放入或更换物品）并静止超过 **1.0 秒** 自动截屏，不挑零件大小、颜色与透明度；内置**与上一张去重**（路过晃影不重拍）与**空台面自动跳过**（任意底板清空点一次「设为当前空背景」即可 5 帧自适应校准），另保留「严格完整入镜框选」模式可选。
-- **交互式弹窗确认拍图**：在 ViMo X 输入 `/huaray-snap`，本地自动弹出独立预览窗口并在顶部高亮确认条——你可以边看画面边摆工件、拉曝光，现场决定**单拍 1 张**、**自定义间隔连拍 2–6 张**、**直接用最新帧**，或者**取消本次拍摄**。
-- **原生接入 ViMo X 视觉模型**：通过标准 **Streamable HTTP MCP** 直接回传图像块，复用 ViMo X 内置多模态模型识图，不需要额外申请第三方大模型 API Key。
+1. **极简暗黑全画幅取景器（对齐 ViMo X 视觉语言）**
+   - `38px` 单行顶栏：连接状态、型号、等宽遥测（`FPS · 曝光 · 增益`）、缩放复位、**图钉置顶开关**、光学十字准星，以及可一键点停的定时拍标签。
+   - 全画幅实时取景窗：支持鼠标锚点滚轮缩放（`50%–400%`）、拖拽平移、双击复位、左下角叠层抓拍徽章与全屏灯箱（`←` / `→` 切图）。
+   - **底部悬浮 4 按钮操作条**：`拍摄`（`Space`）、`自动拍`、`曝光`（紧凑浮层含 `2ms–100ms` 预设）、`设置`（右侧滑出毛玻璃抽屉，收纳设备连接、纯硬件白平衡/去灰、换件自动拍与 5 帧空背景校准、定时抓拍、MCP 地址一键复制）。
+2. **智能双模工作台（不打断对话，也能一键自弹）**
+   - **优先复用 ViMo X 内置右栏**：在 **ViMo X 右侧工作台 → 工具 → 浏览器** 打开 `http://127.0.0.1:8765/` 后，敲 `/huaray-snap` **绝不重复弹窗**，底栏原地切出确认条。
+   - **未开内置浏览器时自动贴边弹小窗**：直接敲 `/huaray-snap` 自动唤醒待机相机，在屏幕右侧贴边弹出约 `460×740` 的纯黑极简独立小窗（无地址栏/标签页、深色标题栏、**默认图钉置顶**不挡左侧 ViMo X 对话）。
+   - **防误关二次确认 + 随时重开**：点 `×` 关小窗时双层确认拦截（页内交互过走原生 `beforeunload`，零点击误关走 Windows 置顶确认框，点「否」直接原位复活小窗不掉线）；关闭后也可在 ViMo X 回复「重开」、在 BAT 黑框按 `O` 键或双击 `open-workbench.bat` 随时拉回。
+3. **开机后台静默自启 + MV Viewer 零冲突自动释放**
+   - 双击 `install-autostart.bat` 即可开机无黑框静默后台待机（`--lazy-connect --idle-release 15`）：**开机时不占相机，MV Viewer 可直接使用**。
+   - ViMo X 发起拍图时按需连接相机；拍完关闭小窗约 `3.5s`（或无窗静默空闲 `15s`）后**自动断开并释放相机句柄**给 MV Viewer，也可随时在「设置 → 断开释放」一键释放。
+4. **纯硬件优先白平衡 + 换件变动静止自动截屏**
+   - 华睿真机优先调用原生 `BalanceWhiteAuto`（Continuous / Once），不叠加软件二次乘算，色彩与 MV Viewer 一致；附带温和去灰通透开关。
+   - 默认 `motion` 模式：物品变动后静止超过 `1.0s` 自动截屏，内置与上一张去重与 5 帧空背景跳过，另保留 `strict` 严格完整入镜框选模式。
 
 ---
 
-## 支持的相机与模式
+## 支持的相机与启动脚本
 
-| 后端模式 | 启动脚本 / 参数 | 说明 |
+| 脚本 / 模式 | 作用 | 说明 |
 | --- | --- | --- |
-| **华睿工业相机（主支持）** | `start-camera.bat`（默认） | 适配 Huaray / iRAYPLE IMV GigE & USB3 面阵相机；自动搜索 `MVSDKmd.dll`，连接后动态读取该型号的曝光与增益合法范围，并自动兼容无 `ExposureAuto` 节点的机型 |
-| **普通 USB 摄像头（可选）** | `start-webcam.bat` / `--webcam` | 需安装 `opencv-python`，方便没有华睿相机的用户用电脑摄像头直接测试实拍和弹窗流程 |
-| **仿真测试模式** | `start-sim.bat` / `--sim --auto-start` | 显式软件仿真（带动态移动纽扣电池与周期性模拟划痕），无硬件时用于联调 UI、MCP 和 Skill |
+| **`install-autostart.bat`（推荐）** | 开机静默后台自启 | 无黑框、免管理员权限；默认 `--lazy-connect --idle-release 15`，**开机不占相机**，MV Viewer 零冲突（卸载用 `uninstall-autostart.bat`） |
+| **`start-camera.bat`** | 华睿真机前台启动 | 适配 Huaray / iRAYPLE IMV GigE & USB3 面阵相机；自动搜索 `MVSDKmd.dll` 并探测曝光/增益合法范围，控制台按 `O` 键随时重开小窗 |
+| **`start-sim.bat`** | 仿真测试模式 | 显式软件仿真（无硬件时联调 UI / MCP / Skill），默认只预览不自动连拍 |
+| **`start-webcam.bat`** | 普通 USB 摄像头 | 需 `opencv-python`，方便用电脑自带/USB 摄像头测试实拍流程 |
+| **`open-workbench.bat`** | 一键重开贴边小窗 | 后台服务运行中，随时双击拉出右侧置顶极简小窗 |
 
-> 注：未连接真机时绝不会静默伪造假画面；仿真模式仅在显式开启 `--sim` 或手动切换时生效。所有 Skill 均内置硬约束：若 MCP 未开启或服务未运行，会直接提示用户启动并停止执行，禁止 Agent 通过 PowerShell 绕过 MCP 自行翻找脚本或偷跑仿真。其他工业相机品牌（海康 MVS、Basler、大恒等）暂未纳入，后续按需扩展后端类即可。
+> 注：未连接真机时绝不会静默伪造假画面；仿真模式仅在显式开启 `--sim` 或手动切换时生效。所有 Skill 均内置硬约束：若 MCP 未开启或服务未运行，会直接提示用户启动并停止执行，禁止 Agent 通过 PowerShell 绕过 MCP 自行翻找脚本或偷跑仿真。
 
 ---
 
@@ -37,64 +43,55 @@
 
 ### 第 1 步：准备 Python 环境
 
-推荐安装独立 **Python 3.11+**（安装时勾选 **Add python.exe to PATH**），然后在本项目根目录安装依赖：
+推荐安装独立 **Python 3.11+**（安装时勾选 **Add python.exe to PATH**），在本项目根目录安装依赖：
 
 ```powershell
 pip install -r requirements.txt
 ```
 
-- 仅 `numpy` 也可运行（无 `pillow` 时自动降级为纯 Python PNG 编码）；强烈建议装 `pillow`，JPEG 编码更快且大幅减少磁盘占用。
+- 仅 `numpy` 也可运行（无 `pillow` 时自动降级为纯 Python PNG 编码）；强烈建议装 `pillow` 开启更快的 JPEG 编码。
 - 如需使用普通 USB 摄像头测试，再执行 `pip install opencv-python`。
-- 若连接真实华睿工业相机，需先安装华睿官方 **MV Viewer**（默认会带有 `MVSDKmd.dll`），并在启动本服务前**关闭 MV Viewer**（相机为独占设备）。
+- 若连接真实华睿工业相机，需先安装华睿官方 **MV Viewer**（默认会带有 `MVSDKmd.dll`）。
 
 ### 第 2 步：启动本地服务 + 挂载 ViMo X MCP
 
-1. 双击启动对应脚本（或命令行运行 `python server.py`）：
-   - 接华睿真机：双击 `start-camera.bat`
+1. 启动本地 MCP 服务（任选一种，启动时默认不弹窗）：
+   - 长期免手动启动（实训室/日常推荐）：双击 `install-autostart.bat`
+   - 临时接华睿真机：双击 `start-camera.bat`
    - 无相机先体验：双击 `start-sim.bat`
-   - 用普通 USB 摄像头：双击 `start-webcam.bat`
-2. 启动后会自动弹出独立预览窗口（默认 `http://127.0.0.1:8765/`），此时 MCP 接口 `http://127.0.0.1:8765/mcp` 已就绪。
-3. 打开 **ViMo X → 设置 → MCP → 添加服务器**：
+2. 打开 **ViMo X → 设置 → MCP → 添加服务器**：
    - **名称**：`huaray-camera`
    - **服务器 URL**：`http://127.0.0.1:8765/mcp`
    - **Bearer Token**：**留空**
-   - 点击 **添加 MCP 服务器** 即可验证通过。
+   - 点击 **添加 MCP 服务器** 验证通过即可。
 
-> **注意**：务必先运行 `start-*.bat`，再去 ViMo X 里点「添加 MCP 服务器」，否则 ViMo X 校验连通性会提示无法验证。
+> **注意**：务必先启动服务（看到 `8765` 就绪），再去 ViMo X 里点「添加 MCP 服务器」，否则 ViMo X 校验连通性会提示无法验证。
 
 ### 第 3 步：一键安装 5 个 `/` 快捷 Skill
 
-双击运行 **`install-skills.bat`**，会自动把 `skills/` 下的 5 个 Skill 安装到本机所有 ViMo X 工程的 `.agents/skills/` 目录。
+双击运行 **`install-skills.bat`**，会自动把 `skills/` 下的 5 个 Skill 安装到本机所有 ViMo X 工程的 `.agents/skills/` 目录（也支持传自定义目录 `install-skills.bat "D:\path\.agents\skills"`）。
 
-也可以传自定义目标目录：
-```cmd
-install-skills.bat "D:\path\to\your\project\.agents\skills"
-```
-
-安装后在 ViMo X 新建对话（或重启一次），输入框打 `/` 即可直接调用：
+安装后在 ViMo X **新建一个对话**，输入框打 `/` 即可直接调用：
 
 | Slash 命令 | 作用 |
 | --- | --- |
-| `/huaray-setup` | 检查 MCP 与相机状态、曝光/增益合法范围、白平衡与换件自动拍状态，引导连接与弹出预览窗 |
-| `/huaray-snap` | **默认触发交互式弹窗拍图**：弹出预览窗让你实时决定拍不拍、单拍还是连拍，确认后直接识图 |
-| `/huaray-watch` | 开启固定间隔连续抓拍或“换件变动静止 1 秒自动截屏”，逐帧识别工件与缺陷并输出汇总表 |
+| `/huaray-setup` | 检查 MCP、待机/连接与自动释放状态、曝光/增益合法范围与白平衡状态，引导接入 |
+| `/huaray-snap` | **默认智能双模交互拍图**：右侧浏览器已开则原地出确认条；未开则自动贴边弹置顶小窗，确认后直接识图 |
+| `/huaray-watch` | 开启固定间隔连续抓拍或“换件变动静止 1 秒自动截屏”，逐帧识别工件与缺陷并汇总对比表 |
 | `/huaray-tune` | 读取相机真实参数范围，热更新曝光、增益、纯硬件白平衡与去灰通透并复拍检查画质 |
 | `/huaray-recent` | 一次拉取最近 1–6 张抓拍画面，对比前后变化 |
 
 ---
 
-## 交互式弹窗拍图是怎么工作的
+## 智能双模交互拍图流程
 
-1. 你在 ViMo X 输入 `/huaray-snap 检查一下当前工件表面有没有划痕`。
-2. ViMo X 调用 `capture_interactive` 工具：
-   - 如果本地预览窗口未打开，服务端自动以 Edge/Chrome 独立应用窗口（`--app=`）弹出；若窗口已开，顶部直接高亮确认栏并提示。
-3. 你看着实时画面摆正工件、拖动右侧**曝光 / 增益**滑块，在顶部确认栏选择：
-   - **单张拍摄（1 张）**
-   - **固定间隔连拍**（现场改张数 `2–6` 和间隔 `0.5–15` 秒，连拍期间画面保持流畅预览，方便你转动工件多角度拍）
-   - **直接用最新帧**
-   - 可顺手填一行备注（如“换了暗场条形光 / 背面”），会连同图像一起发给 AI
-4. 点 **「确认拍摄并回传 AI」**（或按 `Enter`），图像立即传回 ViMo X 识图；如果不想拍，点 **「取消本次拍摄」**（或按 `Esc`），AI 会收到明确取消信号而不会强制盲拍。
-5. **防 60 秒超时机制**：ViMo X 单次 MCP 工具调用超时为 60 秒；本工具单次阻塞上限为 45 秒，如果你调灯/换件超过 45 秒，工具会优雅返回 `waiting` 状态，由 AI 自动调用 `capture_interactive_poll` 无缝续等，不会报错中断。
+1. 在 ViMo X 输入 `/huaray-snap 检查一下当前工件表面有没有划痕`。
+2. `capture_interactive` 自动按需唤醒相机，并按当前状态自动分流：
+   - 若你已在 **ViMo X 右侧「工具 → 浏览器」** 打开 `http://127.0.0.1:8765/` → 不弹外部窗口，底栏原地切换为确认条。
+   - 若你没开任何预览页 → 在屏幕右侧贴边弹出纯黑极简置顶小窗（`460×740`，顶部自带图钉开关）。
+3. 边看实时画面边调曝光/增益，在底栏选择 **单拍 / 连拍（2–6 张、0.5–15s）/ 最新帧**，可填备注后按 `Enter` 确认回传，或按 `Esc` 取消。
+4. 拍完点右上角 `×`（弹确认框防误关，点「是」确认关闭），约 `3.5s` 后自动释放相机给 MV Viewer。
+5. **防 60 秒超时机制**：单次阻塞上限 45 秒；超时后返回 `waiting`，AI 自动调 `capture_interactive_poll` 无缝续等；若小窗被意外关闭则 1.5s 内立刻唤醒返回 `window_closed`，绝不死卡。
 
 ---
 
@@ -102,16 +99,16 @@ install-skills.bat "D:\path\to\your\project\.agents\skills"
 
 | 工具名 | 说明 |
 | --- | --- |
-| `camera_status` | 获取连接状态、后端类型、型号/IP、硬件曝光/增益范围、抓拍状态与最新帧信息 |
-| `camera_connect` | 连接/断开相机（支持指定 `backend`: `huaray` / `webcam` / `sim` 及 `serial`） |
-| `camera_set_params` | 热更新手动曝光（µs）、增益、纯硬件优先白平衡（`auto_wb` / `wb_once`）与去灰通透开关（`dehaze`） |
-| `open_preview_window` | 手动弹出本地实时预览与调参窗口 |
-| `capture_interactive` | 弹出/激活交互式拍图确认窗口并等待用户决策（单次上限 45s） |
-| `capture_interactive_poll` | 续等超过 45s 仍在调整或连拍中的交互拍图请求 |
-| `capture_control` | 直接启停固定间隔连续抓拍（`start` / `stop`）或不弹窗直拍单帧（`snap`） |
-| `auto_swap_control` | 启停换件自动截屏（默认 `motion` 变动静止即拍，支持 5 帧空背景校准跳过空桌与 `strict` 严格完整入镜模式） |
+| `camera_status` | 获取连接/待机状态、自动释放配置、图钉状态、硬件曝光/增益范围与最新帧信息 |
+| `camera_connect` | 连接或断开释放相机（支持 `backend`: `huaray` / `webcam` / `sim` 及 `serial`） |
+| `camera_set_params` | 热更新手动曝光（µs）、增益、纯硬件优先白平衡（`auto_wb` / `wb_once`）与去灰通透（`dehaze`） |
+| `open_preview_window` | 在屏幕右侧贴边弹出纯黑极简置顶小窗 |
+| `capture_interactive` | 智能双模交互拍图（单次上限 45s，默认 `auto_popup=true` 优先复用已开页面） |
+| `capture_interactive_poll` | 续等交互拍图请求；支持 `reopen_popup=true` 误关后一键重新弹回原确认条 |
+| `capture_control` | 启停固定间隔连续抓拍（`start` / `stop`）或不弹窗直拍单帧（`snap`） |
+| `auto_swap_control` | 启停换件自动截屏（默认 `motion` 变动静止即拍，支持 5 帧空背景校准跳过空台面与 `strict` 框选模式） |
 | `get_latest_frame` | 不弹窗直接读取最新一帧（若为空则现拍 1 张） |
-| `wait_next_capture` | 等待固定间隔连续抓拍产出更新的一帧 |
+| `wait_next_capture` | 等待固定间隔或换件自动拍产出更新的一帧 |
 | `get_recent_frames` | 批量获取最近 1–6 帧抓拍图像 |
 
 ---
@@ -137,8 +134,10 @@ plugins:
 python server.py [--host 127.0.0.1] [--port 8765]
                  [--serial SERIAL]
                  [--sim | --webcam [--webcam-index 0]]
+                 [--lazy-connect] [--idle-release 15]
                  [--interval 2.0] [--auto-start]
-                 [--no-browser] [--no-popup]
+                 [--open-browser | --no-popup]
+                 [--log-file PATH]
 ```
 
 常用环境变量（可选）：
@@ -151,12 +150,13 @@ python server.py [--host 127.0.0.1] [--port 8765]
 
 | 现象 | 原因 | 解决方法 |
 | --- | --- | --- |
-| ViMo X 提示「无法保存或验证该 MCP 服务器」 | 本地服务还没启动，或端口不一致 | 先双击 `start-camera.bat` / `start-sim.bat`，确认终端显示 `8765` 已启动后再点添加 |
-| 连华睿相机报未枚举到设备或打开失败 | MV Viewer 正在占用相机，或网线/供电未通 | 先彻底关闭 MV Viewer，确认相机与网口指示灯正常后再点「连接相机」 |
-| 旧版曾报 `[Errno 13] Permission denied` | Windows 资源管理器预览 `captures\` 或杀软短暂锁文件 | 当前版本已改为临时文件原子写 + 自动重试；即使磁盘被短暂占用也会保留内存帧直传 AI，同时建议安装 `pillow` 开启 JPEG 压缩 |
-| 调参报错 `IMV_INVALID_RANGE` 或 `IMV_INVALID_ACCESS` | 部分华睿机型无 `ExposureAuto` 节点，或增益下限为 `1.0` 不能传 `0` | 本服务已内置安全包装与动态范围探测；通过 `/huaray-tune` 或界面滑块调参即可避免越界 |
+| ViMo X 提示「无法保存或验证该 MCP 服务器」 | 本地服务还没启动，或端口不一致 | 先双击 `install-autostart.bat` / `start-camera.bat` / `start-sim.bat`，确认 `8765` 就绪后再点添加 |
+| 连华睿相机报未枚举到设备或打开失败 | MV Viewer 正在占用相机，或网线/供电未通 | 先在 MV Viewer 点「断开」（或关闭 MV Viewer），确认网口指示灯正常后再点「连接相机」 |
+| 用完想立刻切回 MV Viewer | 小窗还开着，或开着自动拍/定时抓拍 | 点小窗右上角 `×` 确认关闭（约 3.5 秒自动释放），或在「设置 → 断开释放」一键释放 |
+| 误关了预览小窗 | 点击了关闭按钮 | 关窗前会弹二次确认（点「否」直接保持）；已关闭时在 ViMo X 回「重开」、BAT 窗口按 `O` 或双击 `open-workbench.bat` 即可恢复 |
+| 旧版曾报 `[Errno 13] Permission denied` | Windows 资源管理器预览 `captures\` 或杀软短暂锁文件 | 已改为临时文件原子写 + 自动重试，且保留内存帧直传 AI，建议安装 `pillow` 开启 JPEG 压缩 |
 | 装完 Skill 在 ViMo X 打 `/` 没看到 | 旧对话不会热加载新 Skill | 在 ViMo X **新建一个对话**或重启一次客户端 |
-| 双击 `.bat` 提示找不到 Python（如精简版 Win10 LTSC 无 winget） | 系统未安装独立 Python（ViMo X 内置 Python 带 ACL 沙箱限制，外部 cmd 无法直接运行） | 前往 [python.org](https://www.python.org/downloads/windows/) 安装 64 位 Python 3.11+，安装时务必勾选 `Add python.exe to PATH`，再执行 `pip install -r requirements.txt` |
+| 双击 `.bat` 提示找不到 Python（如精简版 Win10 LTSC） | 系统未安装独立 Python | 前往 [python.org](https://www.python.org/downloads/windows/) 安装 64 位 Python 3.11+（勾选 `Add python.exe to PATH`），再执行 `pip install -r requirements.txt` |
 
 ---
 
@@ -166,7 +166,7 @@ python server.py [--host 127.0.0.1] [--port 8765]
 python tests/test_server.py
 ```
 
-测试会在独立端口启动仿真服务（`--no-browser --no-popup`），完整覆盖：Web UI 与防缓存头、REST API、Streamable HTTP MCP 握手、全部 11 个工具、交互式单拍/连拍/取消/45s 超时续等（`capture_interactive_poll`）、默认变动静止自动截屏与严格完整入镜模式、纯硬件优先白平衡与去灰 LUT，以及磁盘写锁容错。
+测试会在独立端口启动仿真服务（`--no-browser --no-popup`），完整覆盖：Web UI 与防缓存头、REST API（含图钉置顶、关闭回执与自动释放配置）、Streamable HTTP MCP 握手与全部 11 个工具、智能双模弹窗与待机按需唤醒、误关秒级唤醒与二次确认兜底、交互式单拍/连拍/取消/45s 超时续等、默认变动静止自动截屏与严格完整入镜模式、纯硬件优先白平衡与去灰 LUT，以及磁盘写锁容错。
 
 ## License
 

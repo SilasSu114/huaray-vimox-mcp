@@ -19,6 +19,7 @@ if "%PY_EXE%"=="" (
 )
 echo [2/3] Python: %PY_EXE%
 echo [3/3] Starting USB WEBCAM MCP server on http://127.0.0.1:8765 ...
+echo Dual-mode: open http://127.0.0.1:8765/ in ViMo X Browser, or let /huaray-snap auto-pop mini-window.
 "%PY_EXE%" "%~dp0server.py" --webcam --port 8765 --interval 2.0 %*
 echo [EXIT] Server stopped with code %ERRORLEVEL%
 pause

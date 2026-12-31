@@ -349,6 +349,185 @@ def test_white_balance_unit() -> None:
     print(f"[PASS] Unit test: WhiteBalanceProcessor (hw-bypass=exact, sw-gains={gains}, dehaze 65->{int(crisp[0,0,0])}, 235->{int(crisp[0,1,0])})")
 
 
+def test_smart_dual_mode_and_auto_release_unit() -> None:
+    """Verify Smart Dual-Mode (embedded first, auto right-docked popup when closed) + MV Viewer standby & auto-release."""
+    ui_url = f"http://127.0.0.1:{TEST_PORT}/"
+    cam = srv.CameraService(backend="sim", ui_url=ui_url, idle_release_sec=0.4)
+    cam._ui_close_grace_sec = 0.2
+    mcp = srv.McpDispatcher(cam)
+    try:
+        assert cam.status()["version"] == "1.3.0"
+        # 1. Standby mode before connect: camera is NOT occupied
+        assert cam.status()["connected"] is False
+        assert cam.is_ui_active() is False
+
+        with mock.patch(
+            "server.launch_preview_window",
+            return_value={"opened": True, "mode": "app_window", "url": ui_url},
+        ) as mock_launch:
+            # 2. Default capture_interactive when UI inactive -> auto-connects AND pops right-docked mini-window
+            _, _, rpc_resp = mcp.handle_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "capture_interactive",
+                        "arguments": {"prompt": "验证无活跃页面时自动贴边弹窗", "timeout_sec": 1},
+                    },
+                },
+                session_id="unit-sid",
+            )
+            assert rpc_resp is not None and rpc_resp["result"]["isError"] is False
+            assert cam.status()["connected"] is True, "capture_interactive must auto-connect standby camera"
+            assert mock_launch.call_count == 1, "capture_interactive should auto-pop when no UI is active"
+            payload = json.loads(rpc_resp["result"]["content"][0]["text"])
+            assert payload["status"] == "waiting"
+            assert payload["popup"]["opened"] is True
+            assert "embedded_hint" in payload and ui_url in payload["embedded_hint"]
+            req1_id = payload["request_id"]
+
+            # 3. Once UI heartbeat is active (e.g., ViMo X right-pane Browser or mini-window open) -> MUST NOT re-pop
+            cam.note_ui_heartbeat("tab_main")
+            assert cam.is_ui_active() is True
+            req2, popup_reused = cam.create_interactive_request(prompt="已有页面不重复弹窗")
+            assert mock_launch.call_count == 1, "Must NOT pop up again when UI heartbeat is active"
+            assert popup_reused["opened"] is False and popup_reused["mode"] == "already_open"
+
+            # 3b. Per-tab close removes ONLY that tab immediately (0ms), avoiding stale 3.5s false active!
+            cam.note_ui_heartbeat("tab_side")
+            cam.note_ui_closed("tab_main")
+            assert cam.is_ui_active() is True, "Closing one tab must keep active while second tab remains"
+            cam.note_ui_closed("tab_side")
+            assert cam.is_ui_active() is False, "Closing last tab must mark UI inactive immediately"
+            cam.cancel_interactive(req2.request_id)
+            cam.cancel_interactive(req1_id)
+
+            # 3c. Accidental close while waiting -> wakes up quickly with status='window_closed' (no 45s deadlock!)
+            cam._ui_close_wake_sec = 0.25
+            req_close, _ = cam.create_interactive_request(prompt="测试误关小窗秒级唤醒")
+            cam.note_ui_heartbeat("tab_popup")
+            holder_close: dict[str, Any] = {}
+
+            def _wait_closed() -> None:
+                holder_close["req"] = cam.wait_interactive_result(req_close.request_id, timeout_sec=10.0)
+
+            wt = threading.Thread(target=_wait_closed)
+            wt.start()
+            time.sleep(0.1)
+            cam.note_ui_closed("tab_popup")
+            wt.join(timeout=2.5)
+            assert not wt.is_alive(), "wait_interactive_result hung instead of waking up on window close!"
+            assert holder_close["req"].window_closed is True
+            wc_blocks = srv._interactive_to_mcp_content(holder_close["req"], ui_url=ui_url)
+            wc_payload = json.loads(wc_blocks[0]["text"])
+            assert wc_payload["status"] == "window_closed"
+
+            # 3d. Reopen via capture_interactive_poll(reopen_popup=True) re-pops mini-window and keeps same request_id
+            prev_launches = mock_launch.call_count
+            reopen_info = cam.reopen_interactive(req_close.request_id)
+            assert reopen_info["opened"] is True and mock_launch.call_count == prev_launches + 1
+            assert req_close.window_closed is False
+            cam.cancel_interactive(req_close.request_id)
+
+            # 3e. Close confirmation guard: if popup closed without prior gesture, clicking No re-opens & keeps pending; clicking Yes cancels
+            req_guard, _ = cam.create_interactive_request(prompt="测试防误关弹窗确认")
+            cam.note_ui_heartbeat("tab_guard")
+            prev_launches_g = mock_launch.call_count
+            with mock.patch("server._confirm_close_dialog_win32", return_value=False) as mock_dlg_no:
+                cam.note_ui_closed("tab_guard", is_popup=True, had_gesture=False)
+                for _ in range(30):
+                    if mock_launch.call_count > prev_launches_g:
+                        break
+                    time.sleep(0.05)
+                assert mock_dlg_no.call_count == 1
+                assert mock_launch.call_count == prev_launches_g + 1, "Clicking No on close confirm must reopen mini-window"
+                assert req_guard.status == "pending", "Clicking No must keep pending capture alive"
+
+            cam.note_ui_heartbeat("tab_guard2")
+            with mock.patch("server._confirm_close_dialog_win32", return_value=True) as mock_dlg_yes:
+                cam.note_ui_closed("tab_guard2", is_popup=True, had_gesture=False)
+                for _ in range(30):
+                    if req_guard.status == "cancelled":
+                        break
+                    time.sleep(0.05)
+                assert mock_dlg_yes.call_count == 1
+                assert req_guard.status == "cancelled", "Clicking Yes on close confirm must cancel pending capture"
+
+            # 3f. Window pin toggle updates status
+            pin_off = cam.set_window_pinned(False)
+            assert pin_off["pinned"] is False and cam.status()["window_pinned"] is False
+            pin_on = cam.set_window_pinned(True)
+            assert pin_on["pinned"] is True and cam.status()["window_pinned"] is True
+
+            # 4. Explicit auto_popup=False when UI inactive -> skipped
+            cam.note_ui_closed()
+            prev_before_skip = mock_launch.call_count
+            req3, popup_skip = cam.create_interactive_request(prompt="显式禁用弹窗", auto_popup=False)
+            assert mock_launch.call_count == prev_before_skip
+            assert popup_skip["opened"] is False and popup_skip["mode"] == "skipped"
+            cam.cancel_interactive(req3.request_id)
+
+            # 5. Explicit open_preview_window MCP tool -> launches
+            _, _, open_resp = mcp.handle_rpc(
+                {"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": "open_preview_window", "arguments": {}}},
+                session_id="unit-sid",
+            )
+            assert open_resp is not None and open_resp["result"]["isError"] is False
+            assert mock_launch.call_count == prev_before_skip + 1
+
+        # 6. Idle auto-release must NOT fire while auto_swap is active
+        cam.configure_auto_swap(enabled=True)
+        cam.note_ui_closed()
+        cam._last_activity_ts = time.monotonic() - 10.0
+        time.sleep(0.35)
+        assert cam.status()["connected"] is True, "Must NOT auto-release while auto_swap is active"
+
+        # 7. Stop auto_swap + no UI -> auto-releases cleanly for MV Viewer
+        cam.configure_auto_swap(enabled=False)
+        cam.note_ui_closed()
+        cam._last_activity_ts = time.monotonic() - 1.0
+        for _ in range(25):
+            if not cam.status()["connected"]:
+                break
+            time.sleep(0.08)
+        st_rel = cam.status()
+        assert st_rel["connected"] is False and st_rel["auto_released"] is True, (
+            f"Expected automatic camera release after idle, got {st_rel}"
+        )
+
+        # 8. Fast release after UI closes (/api/ui/closed beacon)
+        cam.connect()
+        cam.configure_idle_release(60.0)
+        cam.note_ui_closed()
+        cam._ui_closed_ts = time.monotonic() - 0.5
+        cam._last_activity_ts = time.monotonic() - 0.5
+        for _ in range(25):
+            if not cam.status()["connected"]:
+                break
+            time.sleep(0.08)
+        st_fast = cam.status()
+        assert st_fast["connected"] is False and st_fast["auto_released"] is True, (
+            f"Expected fast auto-release after UI close beacon, got {st_fast}"
+        )
+
+        # 9. When allow_explicit_popup=False (--no-popup), all popups are suppressed
+        cam_headless = srv.CameraService(backend="sim", ui_url=ui_url, allow_auto_popup=False, allow_explicit_popup=False)
+        try:
+            with mock.patch("server.launch_preview_window") as mock_launch_2:
+                _, popup_suppressed = cam_headless.create_interactive_request(prompt="headless", auto_popup=True)
+                assert mock_launch_2.call_count == 0
+                assert popup_suppressed["mode"] == "suppressed"
+                open_suppressed = cam_headless.open_preview()
+                assert mock_launch_2.call_count == 0
+                assert open_suppressed["mode"] == "suppressed"
+        finally:
+            cam_headless.shutdown()
+    finally:
+        cam.shutdown()
+    print("[PASS] Unit test: Smart Dual-Mode auto-popup, standby on-demand connect, and MV Viewer auto-release")
+
+
 def test_end_to_end_server() -> None:
     proc = subprocess.Popen(
         [
@@ -370,11 +549,14 @@ def test_end_to_end_server() -> None:
 
         # 1. Web UI & status (also verify no-store cache header so updates always load fresh)
         code, html, ui_hdrs = http_get("/")
-        assert code == 200 and b"interactiveBar" in html, "UI missing interactive capture bar"
+        assert code == 200 and b"/api/stream" in html and b"/api/interactive/confirm" in html, (
+            "UI missing core streaming or interactive confirm endpoints"
+        )
         cc = ui_hdrs.get("Cache-Control") or ui_hdrs.get("cache-control") or ""
         assert "no-store" in cc.lower(), f"Expected no-store Cache-Control on /, got {cc}"
         code, st_raw, _ = http_get("/api/status?ui=1")
         st = json.loads(st_raw.decode("utf-8"))
+        assert st["version"] == "1.3.0", f"Expected version 1.3.0, got {st.get('version')}"
         assert st["connected"] is True and st["backend"] == "sim" and st["ui_active"] is True
 
         # 2. MCP initialize + tools/list
@@ -397,7 +579,8 @@ def test_end_to_end_server() -> None:
         assert code == 202
 
         code, list_resp, _ = http_post_json("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, mcp_hdr)
-        tools = [t["name"] for t in list_resp["result"]["tools"]]
+        tools_by_name = {t["name"]: t for t in list_resp["result"]["tools"]}
+        tools = list(tools_by_name.keys())
         expected_tools = {
             "camera_status",
             "camera_connect",
@@ -412,7 +595,9 @@ def test_end_to_end_server() -> None:
             "get_recent_frames",
         }
         assert expected_tools.issubset(set(tools)), f"Missing MCP tools: {expected_tools - set(tools)}"
-        print(f"[PASS] MCP handshake & tools/list ({len(tools)} tools)")
+        auto_popup_prop = tools_by_name["capture_interactive"]["inputSchema"]["properties"]["auto_popup"]
+        assert auto_popup_prop["default"] is True, f"Expected capture_interactive auto_popup default True, got {auto_popup_prop}"
+        print(f"[PASS] MCP handshake & tools/list ({len(tools)} tools, auto_popup default=True)")
 
         # 3. Direct params update + direct snap
         _, resp, _ = http_post_json(
@@ -559,6 +744,9 @@ def test_end_to_end_server() -> None:
         assert wait_resp["result"]["isError"] is False
         wait_payload = json.loads(wait_resp["result"]["content"][0]["text"])
         assert wait_payload["status"] == "waiting"
+        assert "embedded_hint" in wait_payload and "ViMo X" in wait_payload["embedded_hint"] and f"http://127.0.0.1:{TEST_PORT}/" in wait_payload["embedded_hint"], (
+            f"Waiting response missing ViMo X embedded browser hint: {wait_payload}"
+        )
         poll_req_id = wait_payload["request_id"]
 
         holder.clear()
@@ -612,6 +800,19 @@ def test_end_to_end_server() -> None:
         assert sw_stop["result"]["isError"] is False
         print("[PASS] auto_swap_control MCP start/stop")
 
+        # 10. Idle release config, UI close beacon, window pin & open_preview REST endpoints
+        code, idle_resp, _ = http_post_json("/api/idle_release/config", {"idle_release_sec": 20})
+        assert code == 200 and idle_resp["idle_release_sec"] == 20.0
+        code, pin_resp, _ = http_post_json("/api/window/pin", {"pinned": False})
+        assert code == 200 and pin_resp["pinned"] is False
+        code, pin_resp2, _ = http_post_json("/api/window/pin", {"pinned": True})
+        assert code == 200 and pin_resp2["pinned"] is True
+        code, close_resp, _ = http_post_json("/api/ui/closed?cid=test_tab", {"cid": "test_tab"})
+        assert code == 200 and close_resp["ok"] is True
+        code, open_resp, _ = http_post_json("/api/open_preview", {})
+        assert code == 200 and open_resp["mode"] == "suppressed"
+        print("[PASS] REST /api/idle_release/config, /api/window/pin, /api/ui/closed & /api/open_preview")
+
     finally:
         proc.terminate()
         try:
@@ -626,5 +827,6 @@ if __name__ == "__main__":
     test_auto_swap_detector_unit()
     test_motion_mode_unit()
     test_white_balance_unit()
+    test_smart_dual_mode_and_auto_release_unit()
     test_end_to_end_server()
     print("\nALL TESTS PASSED!")

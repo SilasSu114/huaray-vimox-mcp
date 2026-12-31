@@ -9,7 +9,7 @@ description: 开启固定间隔连续抓拍或“变动静止 1 秒自动截屏�
 ## 前置硬约束（必须遵守）
 
 - 仅通过已挂载的相机 MCP 工具操作相机。
-- **若当前会话未挂载相机 MCP 工具或服务未启动**：立即停止并提示用户启动 `start-camera.bat` 并在 ViMo X「设置 → MCP」中开启对应服务。**严禁**使用 PowerShell / Shell 搜索本地文件、私自拉起 `server.py --sim` 或绕过 MCP 调 HTTP 接口。
+- **若当前会话未挂载相机 MCP 工具或服务未启动**：立即停止并提示用户启动 `install-autostart.bat` 或 `start-camera.bat` 并在 ViMo X「设置 → MCP」中开启对应服务。**严禁**使用 PowerShell / Shell 搜索本地文件、私自拉起 `server.py --sim` 或绕过 MCP 调 HTTP 接口。
 
 ## 执行步骤
 

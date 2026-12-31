@@ -3,20 +3,23 @@
 Features:
 - Streamable HTTP MCP endpoint (http://127.0.0.1:8765/mcp) natively compatible with
   ViMo X ("Settings -> MCP -> Add Server", empty Bearer Token) and DeepSeek Harness.
-- Single-owner camera worker thread providing both ~10 FPS MV Viewer-style MJPEG live
-  preview and fixed-interval continuous capture without handle contention.
-- Interactive capture confirmation popup (Edge/Chrome standalone --app window):
-  AI requests a capture -> live preview window pops up -> user adjusts workpiece,
-  exposure, and gain live, then decides whether to shoot, single vs interval burst
-  (1-6 frames), or cancel -> images return directly to the vision model.
-- Supports three explicit backends:
-  1. huaray  : Huaray / iRAYPLE IMV GigE & USB3 industrial cameras (auto-discovers
-               MVSDKmd.dll and queries hardware ExposureTime / Gain ranges dynamically;
-               safely skips ExposureAuto on models without auto-exposure support).
-  2. webcam  : Generic USB / built-in webcam when opencv-python is installed.
-  3. sim     : Explicit software simulator (--sim) for hardware-free testing.
-- Resilient disk storage: retries transient Windows PermissionError locks (e.g. File
-  Explorer preview) and keeps in-memory frame buffers so MCP never aborts on disk lock.
+- Smart Dual-Mode Preview Workbench:
+  1. Embedded first: if you already opened http://127.0.0.1:8765/ in ViMo X right
+     workbench ("Tools -> Browser"), /huaray-snap never pops up an external window
+     and morphs the bottom dock into an in-place capture confirmation bar.
+  2. Auto right-docked mini-window: if no preview tab is open when /huaray-snap runs,
+     automatically opens a sleek dark right-docked Edge/Chrome --app mini-window
+     (~460x740, always-on-top on the right edge) without blocking ViMo X chat.
+- MV Viewer Zero-Conflict Standby & Auto-Release:
+  Supports --lazy-connect (silent background startup without grabbing the camera) and
+  automatic hardware release (--idle-release, default 15s; ~3.5s after closing the
+  mini-window) so MV Viewer can use the industrial camera freely without manual unlock.
+- Single-owner camera worker thread providing both ~10 FPS MJPEG live preview and
+  fixed-interval / auto-swap capture without handle contention.
+- Supports three explicit backends: huaray (Huaray / iRAYPLE IMV GigE & USB3),
+  webcam (generic USB/built-in webcam via OpenCV), and sim (--sim software simulator).
+- Resilient disk storage: retries transient Windows PermissionError locks and keeps
+  in-memory frame buffers so MCP never aborts on disk lock.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import ctypes
 import glob
 import io
 import json
@@ -33,6 +37,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -63,7 +68,7 @@ except Exception:
     HAS_CV2 = False
 
 
-VERSION = "1.2.3"
+VERSION = "1.3.0"
 BASE_DIR = Path(__file__).resolve().parent
 UI_PATH = BASE_DIR / "ui.html"
 CAPTURE_DIR = BASE_DIR / "captures"
@@ -75,6 +80,7 @@ DEFAULT_GAIN = 1.0
 DEFAULT_INTERVAL_SEC = 2.0
 DEFAULT_EXPOSURE_RANGE = (16.0, 1_000_000.0)
 DEFAULT_GAIN_RANGE = (1.0, 32.0)
+DEFAULT_IDLE_RELEASE_SEC = 15.0
 INTERVAL_MIN_SEC = 0.5
 INTERVAL_MAX_SEC = 60.0
 MAX_HISTORY = 50
@@ -207,16 +213,260 @@ def _find_app_browser() -> str | None:
     return None
 
 
-def launch_preview_window(url: str, app_mode: bool = True) -> dict[str, Any]:
-    """Open the live preview workbench in a standalone browser app window (or default browser)."""
+def _get_right_dock_geometry() -> tuple[int, int, int, int]:
+    """Compute a sleek right-docked mini-window rect (x, y, w, h) inside the primary work area."""
+    work_left, work_top, work_right, work_bottom = 0, 0, 1920, 1040
+    if sys.platform == "win32":
+        try:
+            class _RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            rect = _RECT()
+            # SPI_GETWORKAREA = 0x0030 (excludes taskbar)
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                if rect.right > rect.left + 400 and rect.bottom > rect.top + 400:
+                    work_left, work_top, work_right, work_bottom = rect.left, rect.top, rect.right, rect.bottom
+        except Exception:
+            pass
+
+    work_w = work_right - work_left
+    work_h = work_bottom - work_top
+    win_w = min(460, max(380, int(work_w * 0.28)))
+    win_h = min(760, max(560, work_h - 48))
+    win_x = max(work_left + 12, work_right - win_w - 16)
+    win_y = work_top + max(16, (work_h - win_h) // 2)
+    return win_x, win_y, win_w, win_h
+
+
+def _configure_win32_apis() -> tuple[Any, Any] | tuple[None, None]:
+    """Return (user32, dwmapi) with explicit 64-bit safe ctypes argtypes/restype."""
+    if sys.platform != "win32":
+        return None, None
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_uint]
+        user32.MessageBoxW.restype = ctypes.c_int
+
+        dwmapi = getattr(ctypes.windll, "dwmapi", None)
+        if dwmapi is not None:
+            dwmapi.DwmSetWindowAttribute.argtypes = [
+                wintypes.HWND,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.c_uint,
+            ]
+            dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        return user32, dwmapi
+    except Exception:
+        return None, None
+
+
+def _enum_titled_windows_win32(title_substr: str, prefer_app_window: bool = True) -> list[int]:
+    """Return HWNDs of visible top-level windows whose title contains title_substr."""
+    user32, _ = _configure_win32_apis()
+    if user32 is None:
+        return []
+    app_matches: list[int] = []
+    other_matches: list[int] = []
+    try:
+        from ctypes import wintypes
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value
+                if title_substr in title:
+                    is_tabbed_browser = ("Microsoft" in title and "Edge" in title) or ("Google Chrome" in title)
+                    if not is_tabbed_browser:
+                        app_matches.append(int(hwnd))
+                    else:
+                        other_matches.append(int(hwnd))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    if prefer_app_window and app_matches:
+        return app_matches
+    return app_matches + other_matches
+
+
+def _set_window_topmost_win32(
+    hwnd: int,
+    pinned: bool,
+    geometry: tuple[int, int, int, int] | None = None,
+) -> bool:
+    """Apply (or remove) WS_EX_TOPMOST and optional dark titlebar/geometry on a Win32 HWND."""
+    user32, dwmapi = _configure_win32_apis()
+    if user32 is None or not hwnd:
+        return False
+    try:
+        if not user32.IsWindow(hwnd):
+            return False
+        if dwmapi is not None:
+            dark = ctypes.c_int(1)
+            for attr in (20, 19):
+                try:
+                    dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(dark), ctypes.sizeof(dark))
+                except Exception:
+                    pass
+        # HWND_TOPMOST = -1, HWND_NOTOPMOST = -2
+        z_after = -1 if pinned else -2
+        if geometry is not None:
+            win_x, win_y, win_w, win_h = geometry
+            flags = 0x0040  # SWP_SHOWWINDOW
+            ok = bool(user32.SetWindowPos(hwnd, z_after, int(win_x), int(win_y), int(win_w), int(win_h), flags))
+        else:
+            flags = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            ok = bool(user32.SetWindowPos(hwnd, z_after, 0, 0, 0, 0, flags))
+        # Verify actual extended style bit WS_EX_TOPMOST (0x00000008)
+        ex_style = int(user32.GetWindowLongW(hwnd, -20))
+        is_topmost = bool(ex_style & 0x00000008)
+        return ok and (is_topmost == bool(pinned))
+    except Exception:
+        return False
+
+
+def _confirm_close_dialog_win32(has_pending_capture: bool) -> bool:
+    """Show a native topmost Windows close confirmation dialog.
+
+    Returns True if the user confirms closing, False if they want to keep/reopen the mini-window.
+    """
+    user32, _ = _configure_win32_apis()
+    if user32 is None:
+        return True
+    try:
+        if has_pending_capture:
+            msg = (
+                "当前还有待确认的拍摄请求，确定要关闭预览小窗吗？\n\n"
+                "· 点「是(Y)」：关闭小窗并取消本次拍摄（自动释放相机给 MV Viewer）\n"
+                "· 点「否(N)」：立刻重新打开预览小窗继续拍摄"
+            )
+        else:
+            msg = (
+                "确定要关闭华睿相机预览小窗吗？\n\n"
+                "· 点「是(Y)」：关闭小窗并自动释放相机给 MV Viewer\n"
+                "· 点「否(N)」：保持预览小窗打开"
+            )
+        # MB_YESNO (0x4) | MB_ICONQUESTION (0x20) | MB_DEFBUTTON2 (0x100) | MB_TOPMOST (0x40000) | MB_SETFOREGROUND (0x10000)
+        flags = 0x00000004 | 0x00000020 | 0x00000100 | 0x00040000 | 0x00010000
+        res = int(user32.MessageBoxW(0, msg, "华睿相机工作台 · 确认关闭", flags))
+        return res == 6  # IDYES = 6, IDNO = 7
+    except Exception:
+        return True
+
+
+def _polish_popup_window_win32(
+    win_x: int,
+    win_y: int,
+    win_w: int,
+    win_h: int,
+    existing_hwnds: set[int],
+    pinned: bool = True,
+    on_found: Any = None,
+    title_substr: str = "华睿相机工作台",
+) -> None:
+    """Apply dark titlebar, right-docked geometry, and topmost pin once the app window appears."""
+    if sys.platform != "win32":
+        return
+    try:
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            current = _enum_titled_windows_win32(title_substr, prefer_app_window=True)
+            candidates = [h for h in current if h not in existing_hwnds] or current
+            if candidates:
+                hwnd = candidates[-1]
+                if callable(on_found):
+                    try:
+                        on_found(hwnd)
+                    except Exception:
+                        pass
+                _set_window_topmost_win32(hwnd, pinned=pinned, geometry=(win_x, win_y, win_w, win_h))
+                # Re-assert after Chromium finishes initial paint/activation so z-order sticks
+                time.sleep(0.55)
+                _set_window_topmost_win32(hwnd, pinned=pinned, geometry=None)
+                return
+            time.sleep(0.15)
+    except Exception:
+        pass
+
+
+def launch_preview_window(
+    url: str,
+    app_mode: bool = True,
+    right_dock: bool = True,
+    pinned: bool = True,
+    on_hwnd_found: Any = None,
+) -> dict[str, Any]:
+    """Open the live preview workbench in a sleek right-docked mini-window (or default browser)."""
     if app_mode:
         browser = _find_app_browser()
         if browser:
             try:
+                parsed = urllib.parse.urlsplit(url)
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                qs.setdefault("popup", ["1"])
+                popup_url = urllib.parse.urlunsplit(
+                    (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(qs, doseq=True), parsed.fragment)
+                )
+                win_x, win_y, win_w, win_h = _get_right_dock_geometry() if right_dock else (120, 80, 1180, 780)
+                profile_root = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "huaray-vimox-mcp"
+                profile_dir = profile_root / "mini-window-profile"
+                try:
+                    profile_dir.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    profile_dir = Path(tempfile.gettempdir()) / "huaray-vimox-mcp-mini-profile"
+
+                existing_hwnds = (
+                    set(_enum_titled_windows_win32("华睿相机工作台", prefer_app_window=True))
+                    if (sys.platform == "win32" and right_dock)
+                    else set()
+                )
                 cmd = [
                     browser,
-                    f"--app={url}",
-                    "--window-size=1280,820",
+                    f"--app={popup_url}",
+                    f"--user-data-dir={profile_dir}",
+                    f"--window-size={win_w},{win_h}",
+                    f"--window-position={win_x},{win_y}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
                     "--new-window",
                 ]
                 kwargs: dict[str, Any] = {
@@ -229,7 +479,21 @@ def launch_preview_window(url: str, app_mode: bool = True) -> dict[str, Any]:
                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                     )
                 subprocess.Popen(cmd, **kwargs)
-                return {"opened": True, "mode": "app_window", "browser": Path(browser).name, "url": url}
+                if sys.platform == "win32" and right_dock:
+                    threading.Thread(
+                        target=_polish_popup_window_win32,
+                        args=(win_x, win_y, win_w, win_h, existing_hwnds, pinned, on_hwnd_found),
+                        name="popup-window-polish",
+                        daemon=True,
+                    ).start()
+                return {
+                    "opened": True,
+                    "mode": "app_window",
+                    "browser": Path(browser).name,
+                    "url": popup_url,
+                    "pinned": bool(pinned),
+                    "geometry": {"x": win_x, "y": win_y, "w": win_w, "h": win_h},
+                }
             except Exception:
                 pass
     try:
@@ -562,7 +826,9 @@ class InteractiveCaptureRequest:
     error: str | None = None
     frames: list[CapturedFrame] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    created_mono: float = field(default_factory=time.monotonic)
     updated_at: float = field(default_factory=time.time)
+    window_closed: bool = False
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -1349,7 +1615,10 @@ class CameraService:
         preferred_serial: str | None = None,
         webcam_index: int = 0,
         ui_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}/",
-        allow_popup: bool = True,
+        allow_auto_popup: bool = True,
+        allow_explicit_popup: bool = True,
+        allow_popup: bool | None = None,
+        idle_release_sec: float = DEFAULT_IDLE_RELEASE_SEC,
     ) -> None:
         self._lock = threading.RLock()
         self._capture_cond = threading.Condition(self._lock)
@@ -1359,12 +1628,17 @@ class CameraService:
         self._preferred_serial = preferred_serial
         self._webcam_index = int(webcam_index)
         self._ui_url = ui_url.rstrip("/") + "/"
-        self._allow_popup = bool(allow_popup)
+        self._allow_auto_popup = bool(allow_auto_popup)
+        self._allow_explicit_popup = bool(allow_explicit_popup if allow_popup is None else allow_popup)
+        self._idle_release_sec = max(0.0, float(idle_release_sec))
+        self._ui_close_grace_sec = 2.5
+        self._ui_close_wake_sec = 1.5
 
         self._huaray_mod: Any = None
         self._sdk_dll: str = _locate_huaray_sdk_dll() or ""
         self._camera: Any = None
         self._connected = False
+        self._auto_released = False
         self._device_info: dict[str, Any] = {}
         self._last_error: str | None = None
 
@@ -1390,10 +1664,17 @@ class CameraService:
         # Continuous white balance (hardware BalanceWhiteAuto + software Gray-World fallback)
         self._wb = WhiteBalanceProcessor(enabled=True)
 
-        # Interactive popup capture state
+        # Interactive popup, pin-on-top & idle auto-release state
+        self._ui_clients: dict[str, float] = {}
         self._last_ui_heartbeat = 0.0
+        self._ui_closed_ts = 0.0
+        self._last_activity_ts = time.monotonic()
         self._interactive_requests: dict[str, InteractiveCaptureRequest] = {}
         self._active_interactive_id: str | None = None
+        self._popup_hwnd: int | None = None
+        self._window_pinned: bool = True
+        self._close_confirm_active: bool = False
+        self._allow_close_confirm: bool = bool(allow_explicit_popup)
 
         self._stop_event = threading.Event()
         self._worker = threading.Thread(target=self._run_loop, name="camera-worker", daemon=True)
@@ -1401,15 +1682,161 @@ class CameraService:
         CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
         self._worker.start()
 
+    @property
+    def ui_url(self) -> str:
+        with self._lock:
+            return self._ui_url
+
     def set_ui_url(self, ui_url: str) -> None:
         with self._lock:
             self._ui_url = ui_url.rstrip("/") + "/"
 
-    def note_ui_heartbeat(self) -> None:
-        self._last_ui_heartbeat = time.monotonic()
+    def touch_activity(self) -> None:
+        self._last_activity_ts = time.monotonic()
+
+    def note_ui_heartbeat(self, client_id: str | None = None) -> None:
+        now = time.monotonic()
+        cid = (client_id or "").strip() or "_default"
+        with self._lock:
+            self._ui_clients[cid] = now
+            self._last_ui_heartbeat = now
+            self._last_activity_ts = now
+            self._ui_closed_ts = 0.0
+            if self._active_interactive_id:
+                req = self._interactive_requests.get(self._active_interactive_id)
+                if req and req.status == "pending" and req.window_closed:
+                    req.window_closed = False
+
+    def note_ui_closed(
+        self,
+        client_id: str | None = None,
+        is_popup: bool = False,
+        had_gesture: bool = True,
+    ) -> None:
+        now = time.monotonic()
+        cid = (client_id or "").strip()
+        need_confirm = False
+        has_pending = False
+        pending_req_id: str | None = None
+        with self._lock:
+            if cid:
+                self._ui_clients.pop(cid, None)
+            else:
+                self._ui_clients.clear()
+            if not self._ui_clients:
+                self._last_ui_heartbeat = 0.0
+            self._ui_closed_ts = now
+            active_req = (
+                self._interactive_requests.get(self._active_interactive_id)
+                if self._active_interactive_id
+                else None
+            )
+            has_pending = bool(active_req and active_req.status == "pending")
+            pending_req_id = active_req.request_id if has_pending and active_req else None
+            # When Edge/Chrome skipped beforeunload (no prior click in the popup), ask via native Win32 MessageBox
+            if (
+                sys.platform == "win32"
+                and self._allow_close_confirm
+                and is_popup
+                and not had_gesture
+                and not self._ui_clients
+                and not self._close_confirm_active
+                and (has_pending or self._connected)
+            ):
+                self._close_confirm_active = True
+                need_confirm = True
+            self._interactive_cond.notify_all()
+
+        if need_confirm:
+            threading.Thread(
+                target=self._run_close_confirm_guard,
+                args=(pending_req_id, has_pending),
+                name="popup-close-confirm",
+                daemon=True,
+            ).start()
+
+    def _run_close_confirm_guard(self, pending_req_id: str | None, has_pending: bool) -> None:
+        try:
+            # Short wait to skip F5 refreshes (which reconnect within ~0.3s)
+            time.sleep(0.55)
+            if self.is_ui_active():
+                return
+            confirmed_close = _confirm_close_dialog_win32(has_pending_capture=has_pending)
+            if confirmed_close:
+                with self._lock:
+                    if pending_req_id:
+                        req = self._interactive_requests.get(pending_req_id)
+                        if req and req.status == "pending":
+                            req.status = "cancelled"
+                            req.user_note = "用户确认关闭预览小窗"
+                            req.updated_at = time.time()
+                    self._ui_closed_ts = time.monotonic()
+                    self._interactive_cond.notify_all()
+            else:
+                # User clicked No (accidental close!) -> immediately reopen right-docked pinned mini-window!
+                if pending_req_id:
+                    try:
+                        self.reopen_interactive(pending_req_id)
+                        return
+                    except Exception:
+                        pass
+                try:
+                    self.ensure_connected()
+                except Exception:
+                    pass
+                self.open_preview()
+        finally:
+            with self._lock:
+                self._close_confirm_active = False
+                self._interactive_cond.notify_all()
+
+    def set_window_pinned(self, pinned: bool | None = None) -> dict[str, Any]:
+        with self._lock:
+            target = (not self._window_pinned) if pinned is None else bool(pinned)
+            self._window_pinned = target
+            hwnd = self._popup_hwnd
+
+        applied = False
+        if sys.platform == "win32":
+            if not hwnd:
+                found = _enum_titled_windows_win32("华睿相机工作台", prefer_app_window=True)
+                if found:
+                    hwnd = found[-1]
+                    with self._lock:
+                        self._popup_hwnd = hwnd
+            if hwnd:
+                applied = _set_window_topmost_win32(hwnd, pinned=target, geometry=None)
+                if not applied:
+                    # Retry with freshly enumerated HWND in case window recreated
+                    found = _enum_titled_windows_win32("华睿相机工作台", prefer_app_window=True)
+                    if found:
+                        hwnd = found[-1]
+                        with self._lock:
+                            self._popup_hwnd = hwnd
+                        applied = _set_window_topmost_win32(hwnd, pinned=target, geometry=None)
+        return {"pinned": self._window_pinned, "applied": applied, "has_window": bool(hwnd)}
 
     def is_ui_active(self, stale_sec: float = 3.5) -> bool:
-        return (time.monotonic() - self._last_ui_heartbeat) <= stale_sec
+        now = time.monotonic()
+        with self._lock:
+            stale = [k for k, ts in self._ui_clients.items() if (now - ts) > stale_sec]
+            for k in stale:
+                self._ui_clients.pop(k, None)
+            return bool(self._ui_clients)
+
+    def configure_idle_release(self, idle_release_sec: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            if idle_release_sec is not None:
+                self._idle_release_sec = max(0.0, min(3600.0, float(idle_release_sec)))
+            self.touch_activity()
+            return self.status()
+
+    def ensure_connected(self) -> dict[str, Any]:
+        with self._lock:
+            self.touch_activity()
+            if self._connected:
+                return self.status()
+            return self.connect()
 
     def _clamp_params(self, exposure_us: float, gain: float) -> tuple[float, float]:
         emin, emax = self._exposure_range
@@ -1486,7 +1913,10 @@ class CameraService:
                 self._camera = cam
                 self._device_info = info
                 self._connected = True
+                self._auto_released = False
+                self._ui_closed_ts = 0.0
                 self._last_error = None
+                self.touch_activity()
                 return self.status()
 
             if self._backend == "webcam":
@@ -1498,7 +1928,10 @@ class CameraService:
                     self._camera = cam
                     self._device_info = info
                     self._connected = True
+                    self._auto_released = False
+                    self._ui_closed_ts = 0.0
                     self._last_error = None
+                    self.touch_activity()
                     return self.status()
                 except Exception as exc:
                     self._last_error = str(exc)
@@ -1513,7 +1946,7 @@ class CameraService:
                 self._sdk_dll = dll
                 devices = mod.list_huaray_devices()
                 if not devices:
-                    raise RuntimeError("未枚举到华睿工业相机。请检查相机供电与网线/USB 连接，并确认已关闭 MV Viewer。")
+                    raise RuntimeError("未枚举到华睿工业相机。请检查相机供电与网线/USB 连接，或先在 MV Viewer 中点击「断开」释放相机后再试。")
                 chosen = devices[0]
                 if target_serial:
                     for d in devices:
@@ -1550,9 +1983,15 @@ class CameraService:
                     "transport": chosen.transport,
                 }
                 self._connected = True
+                self._auto_released = False
+                self._ui_closed_ts = 0.0
                 self._last_error = None
+                self.touch_activity()
             except Exception as exc:
-                self._last_error = str(exc)
+                err_txt = str(exc)
+                if "MV Viewer" not in err_txt:
+                    err_txt = f"{err_txt}（若 MV Viewer 正在连接该相机，请先在 MV Viewer 点「断开」后再试）"
+                self._last_error = err_txt
                 self._connected = False
                 self._camera = None
                 raise RuntimeError(self._last_error) from exc
@@ -1560,7 +1999,9 @@ class CameraService:
 
     def _disconnect_locked(self) -> None:
         self._auto_capture = False
+        self._auto_swap.enabled = False
         self._connected = False
+        self._preview_fps = 0.0
         cam, self._camera = self._camera, None
         if cam is not None:
             try:
@@ -1572,11 +2013,14 @@ class CameraService:
     def disconnect(self) -> dict[str, Any]:
         with self._lock:
             self._disconnect_locked()
+            self._auto_released = False
+            self._ui_closed_ts = 0.0
             self._last_error = None
             return self.status()
 
     def set_params(self, exposure_us: float | None = None, gain: float | None = None) -> dict[str, Any]:
         with self._lock:
+            self.touch_activity()
             new_exp = self._exposure_us if exposure_us is None else float(exposure_us)
             new_gain = self._gain if gain is None else float(gain)
             new_exp, new_gain = self._clamp_params(new_exp, new_gain)
@@ -1612,6 +2056,7 @@ class CameraService:
         dehaze: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            self.touch_activity()
             if dehaze is not None:
                 self._wb.dehaze = bool(dehaze)
             if calibrate_once:
@@ -1648,11 +2093,12 @@ class CameraService:
 
     def configure_capture(self, auto_capture: bool | None = None, interval_sec: float | None = None) -> dict[str, Any]:
         with self._lock:
+            self.touch_activity()
             if interval_sec is not None:
                 self._interval_sec = round(max(INTERVAL_MIN_SEC, min(INTERVAL_MAX_SEC, float(interval_sec))), 2)
             if auto_capture is not None:
                 if auto_capture and not self._connected:
-                    raise RuntimeError("相机尚未连接，请先连接相机后再开启连续抓拍。")
+                    self.connect()
                 self._auto_capture = bool(auto_capture)
                 if self._auto_capture:
                     self._last_auto_ts = 0.0
@@ -1674,8 +2120,9 @@ class CameraService:
         reset: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
-            if enabled and not self._connected:
-                raise RuntimeError("相机尚未连接，请先连接相机后再开启换件自动抓拍。")
+            self.touch_activity()
+            if (enabled or calibrate_bg) and not self._connected:
+                self.connect()
             if calibrate_bg:
                 if not self._connected or self._camera is None:
                     raise RuntimeError("相机尚未连接，无法采集背景基准。")
@@ -1766,6 +2213,7 @@ class CameraService:
 
     def snap_now(self, reason: str = "manual") -> CapturedFrame:
         with self._lock:
+            self.touch_activity()
             if not self._connected:
                 self.connect()
             rgb = self._grab_rgb_locked()
@@ -1777,6 +2225,7 @@ class CameraService:
 
     def get_latest_frame(self, auto_snap_if_empty: bool = True) -> CapturedFrame:
         with self._lock:
+            self.touch_activity()
             if self._history:
                 return self._history[-1]
             if not auto_snap_if_empty:
@@ -1786,16 +2235,21 @@ class CameraService:
     def get_recent_frames(self, count: int = 3) -> list[CapturedFrame]:
         count = max(1, min(INTERACTIVE_MAX_COUNT, int(count)))
         with self._lock:
-            if not self._history and self._connected:
-                self.snap_now(reason="mcp_snap")
+            self.touch_activity()
+            if not self._history:
+                if not self._connected:
+                    self.connect()
+                if self._connected:
+                    self.snap_now(reason="mcp_snap")
             return list(self._history)[-count:]
 
     def wait_next_frame(self, after_frame_id: int | None = None, timeout_sec: float = 15.0) -> CapturedFrame:
         timeout_sec = max(1.0, min(MCP_MAX_WAIT_SEC, float(timeout_sec)))
         deadline = time.monotonic() + timeout_sec
         with self._lock:
+            self.touch_activity()
             if not self._connected:
-                raise RuntimeError("相机尚未连接，请先调用 camera_connect 或在预览窗连接相机。")
+                self.connect()
             target_after = self._capture_seq if after_frame_id is None else int(after_frame_id)
             if not self._auto_capture and not self._auto_swap.enabled:
                 wait_s = min(timeout_sec, self._interval_sec)
@@ -1816,11 +2270,21 @@ class CameraService:
     # Interactive Capture Confirmation Popup Engine
     # -------------------------------------------------------------------------
 
+    def _remember_popup_hwnd(self, hwnd: int) -> None:
+        with self._lock:
+            self._popup_hwnd = int(hwnd)
+
     def open_preview(self, query: str = "") -> dict[str, Any]:
         url = self._ui_url + (f"?{query}" if query else "")
-        if not self._allow_popup:
+        if not self._allow_explicit_popup:
             return {"opened": False, "mode": "suppressed", "url": url}
-        return launch_preview_window(url, app_mode=True)
+        return launch_preview_window(
+            url,
+            app_mode=True,
+            right_dock=True,
+            pinned=self._window_pinned,
+            on_hwnd_found=self._remember_popup_hwnd,
+        )
 
     def create_interactive_request(
         self,
@@ -1828,7 +2292,7 @@ class CameraService:
         default_mode: str = "single",
         default_count: int = 1,
         default_interval_sec: float = 2.0,
-        auto_popup: bool = True,
+        auto_popup: bool | None = None,
         force_popup: bool = False,
     ) -> tuple[InteractiveCaptureRequest, dict[str, Any]]:
         mode = default_mode if default_mode in ("single", "interval", "latest") else "single"
@@ -1836,6 +2300,9 @@ class CameraService:
         interval = round(max(0.5, min(15.0, float(default_interval_sec))), 2)
         if mode == "interval" and count < 2:
             count = 3
+
+        # On-demand auto-connect when server is in standby/auto-released mode
+        self.ensure_connected()
 
         req_id = uuid.uuid4().hex[:8]
         req = InteractiveCaptureRequest(
@@ -1847,6 +2314,7 @@ class CameraService:
         )
 
         with self._lock:
+            self.touch_activity()
             # Mark any previous pending request as superseded so only one decision bar shows
             if self._active_interactive_id:
                 prev = self._interactive_requests.get(self._active_interactive_id)
@@ -1863,9 +2331,17 @@ class CameraService:
             self._interactive_cond.notify_all()
             ui_active = self.is_ui_active()
 
-        popup_info: dict[str, Any] = {"opened": False, "mode": "already_open" if ui_active else "skipped", "url": self._ui_url}
-        if auto_popup and (force_popup or not ui_active):
-            popup_info = self.open_preview(query=f"capture_req={req_id}")
+        want_popup = self._allow_auto_popup if auto_popup is None else bool(auto_popup)
+        popup_info: dict[str, Any] = {
+            "opened": False,
+            "mode": "already_open" if ui_active else "skipped",
+            "url": self._ui_url,
+        }
+        if (want_popup or force_popup) and (force_popup or not ui_active):
+            if self._allow_explicit_popup:
+                popup_info = self.open_preview(query=f"capture_req={req_id}")
+            else:
+                popup_info = {"opened": False, "mode": "suppressed", "url": self._ui_url}
         return req, popup_info
 
     def get_active_interactive(self) -> dict[str, Any] | None:
@@ -1894,6 +2370,7 @@ class CameraService:
             chosen_count = 1
 
         with self._lock:
+            self.touch_activity()
             req = self._interactive_requests.get(request_id)
             if req is None:
                 raise KeyError(f"未找到拍摄请求：{request_id}")
@@ -1974,6 +2451,7 @@ class CameraService:
 
     def cancel_interactive(self, request_id: str, note: str = "") -> dict[str, Any]:
         with self._lock:
+            self.touch_activity()
             req = self._interactive_requests.get(request_id)
             if req is None:
                 raise KeyError(f"未找到拍摄请求：{request_id}")
@@ -1985,6 +2463,25 @@ class CameraService:
                 self._interactive_cond.notify_all()
             return req.to_public()
 
+    def reopen_interactive(self, request_id: str) -> dict[str, Any]:
+        """Re-wake standby camera and re-pop the mini-window for a still-pending interactive request."""
+        with self._lock:
+            req = self._interactive_requests.get(request_id)
+            if req is None:
+                raise KeyError(f"未找到拍摄请求：{request_id}")
+            if req.status != "pending":
+                return {"opened": False, "mode": "not_pending", "url": self._ui_url}
+            req.window_closed = False
+            req.created_mono = time.monotonic()
+            self._ui_closed_ts = 0.0
+            self.touch_activity()
+            ui_active = self.is_ui_active()
+
+        self.ensure_connected()
+        if ui_active:
+            return {"opened": False, "mode": "already_open", "url": self._ui_url}
+        return self.open_preview(query=f"capture_req={request_id}")
+
     def wait_interactive_result(self, request_id: str, timeout_sec: float = MCP_MAX_WAIT_SEC) -> InteractiveCaptureRequest:
         wait_limit = max(1.0, min(MCP_MAX_WAIT_SEC, float(timeout_sec)))
         deadline = time.monotonic() + wait_limit
@@ -1993,10 +2490,21 @@ class CameraService:
             if req is None:
                 raise KeyError(f"未找到拍摄请求：{request_id}")
             while req.status in ("pending", "capturing"):
-                remaining = deadline - time.monotonic()
+                now_mono = time.monotonic()
+                # Wake up quickly (~1.5s) if user closed the preview window while waiting (and no close-confirm dialog is open)
+                if (
+                    req.status == "pending"
+                    and not self._close_confirm_active
+                    and self._ui_closed_ts > req.created_mono
+                    and (now_mono - self._ui_closed_ts) >= self._ui_close_wake_sec
+                    and not self.is_ui_active()
+                ):
+                    req.window_closed = True
+                    break
+                remaining = deadline - now_mono
                 if remaining <= 0:
                     break
-                self._interactive_cond.wait(timeout=remaining)
+                self._interactive_cond.wait(timeout=min(remaining, 0.25))
             return req
 
     # -------------------------------------------------------------------------
@@ -2056,6 +2564,9 @@ class CameraService:
                 "capture_dir": str(CAPTURE_DIR),
                 "ui_url": self._ui_url,
                 "ui_active": self.is_ui_active(),
+                "window_pinned": self._window_pinned,
+                "idle_release_sec": self._idle_release_sec,
+                "auto_released": self._auto_released,
                 "latest_frame": latest,
                 "active_interactive": active_req,
                 "last_error": self._last_error,
@@ -2102,6 +2613,42 @@ class CameraService:
                         self._last_error = warn_msg
                     except Exception as exc:
                         self._last_error = f"采图异常：{exc}"
+
+                # Automatic camera release when idle / after closing preview window (frees camera for MV Viewer)
+                if self._connected and self._idle_release_sec > 0:
+                    now_mono = time.monotonic()
+                    active_req = (
+                        self._interactive_requests.get(self._active_interactive_id)
+                        if self._active_interactive_id
+                        else None
+                    )
+                    has_interactive = bool(
+                        active_req
+                        and (
+                            active_req.status == "capturing"
+                            or (active_req.status == "pending" and not active_req.window_closed)
+                        )
+                    )
+                    busy = (
+                        self.is_ui_active()
+                        or self._close_confirm_active
+                        or self._auto_capture
+                        or self._auto_swap.enabled
+                        or has_interactive
+                    )
+                    if not busy:
+                        closed_ready = (
+                            self._ui_closed_ts > 0.0
+                            and (now_mono - self._ui_closed_ts) >= self._ui_close_grace_sec
+                            and self._last_ui_heartbeat < self._ui_closed_ts
+                            and (now_mono - self._last_activity_ts) >= self._ui_close_grace_sec
+                        )
+                        idle_ready = (now_mono - self._last_activity_ts) >= self._idle_release_sec
+                        if closed_ready or idle_ready:
+                            self._disconnect_locked()
+                            self._auto_released = True
+                            self._ui_closed_ts = 0.0
+                            self._last_error = None
             elapsed = time.monotonic() - t0
             sleep_for = max(0.02, PREVIEW_LOOP_SEC - elapsed)
             self._stop_event.wait(sleep_for)
@@ -2154,37 +2701,42 @@ MCP_TOOLS = [
     },
     {
         "name": "open_preview_window",
-        "description": "在本地弹出独立的实时预览与调参窗口（Edge/Chrome 独立窗口或默认浏览器），方便用户直接观察画面和拖动滑块。",
+        "description": "在屏幕右侧贴边弹出独立极简暗黑预览小窗（约 460x740、置顶无地址栏，不遮挡 ViMo X 对话）；若用户已在 ViMo X 右侧「工具 → 浏览器」打开工作台，则可直接复用该嵌入式面板。",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "capture_interactive",
         "description": (
-            "弹出/激活实时预览确认窗口，让用户边看画面边实时决定要不要拍、怎么拍（单张 / 自定义间隔连拍 1-6 张 / 复用最新帧，或取消拍摄），"
-            "用户点击确认后立刻将拍到的图像回传给当前视觉模型识别。单次最多阻塞 45 秒以兼容 ViMo X 超时限制；"
-            "若返回 waiting/capturing 状态，请用返回的 request_id 调用 capture_interactive_poll 继续等待。"
+            "智能双模交互拍图：若用户已在 ViMo X 右侧「工具 → 浏览器」或小窗中打开工作台，则绝不重复弹窗、直接原地切出确认条；"
+            "若尚未打开任何预览页，则自动连接待机相机并在屏幕右侧贴边弹出纯黑极简置顶小窗（约 460x740），让用户边看实时画面边决定单张、连拍（1-6 张）、复用最新帧或取消；"
+            "关闭小窗后约 3.5 秒自动释放相机句柄，不影响 MV Viewer 使用。单次最多阻塞 45 秒；若返回 waiting/capturing，请用 request_id 调用 capture_interactive_poll 继续等待。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "展示给用户的简短拍摄说明，例如：请对准待检工件正面，调好曝光后确认拍摄"},
-                "default_mode": {"type": "string", "enum": ["single", "interval", "latest"], "default": "single", "description": "弹窗默认选中的拍摄模式"},
+                "default_mode": {"type": "string", "enum": ["single", "interval", "latest"], "default": "single", "description": "工作台默认选中的拍摄模式"},
                 "default_count": {"type": "integer", "minimum": 1, "maximum": 6, "default": 1, "description": "连拍模式默认张数（1-6）"},
                 "default_interval_sec": {"type": "number", "minimum": 0.5, "maximum": 15, "default": 2.0, "description": "连拍模式默认间隔秒数（0.5-15）"},
                 "timeout_sec": {"type": "number", "minimum": 5, "maximum": 45, "default": 45, "description": "单次等待上限（秒，最大 45）"},
-                "auto_popup": {"type": "boolean", "default": True, "description": "预览窗未打开时自动弹出独立窗口"},
+                "auto_popup": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "默认 true（智能双模：若右侧工作台或小窗已打开则不重复弹；未打开时自动在右侧贴边弹出极简小窗）；传 false 则永不弹窗",
+                },
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "capture_interactive_poll",
-        "description": "继续等待用户尚未点完确认（或正在连拍中）的 capture_interactive 请求，拿到确认后的实拍图像返回给视觉模型。",
+        "description": "继续等待用户尚未点完确认（或正在连拍中）的 capture_interactive 请求；若用户误关了预览小窗并要求重新打开，可传 reopen_popup=true 立即重新弹出贴边小窗。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "request_id": {"type": "string", "description": "capture_interactive 返回的 request_id"},
                 "timeout_sec": {"type": "number", "minimum": 5, "maximum": 45, "default": 45, "description": "继续等待的秒数（最大 45）"},
+                "reopen_popup": {"type": "boolean", "default": False, "description": "设为 true 时，若当前没有活跃预览页则自动重新弹出右侧贴边小窗并唤醒相机"},
             },
             "required": ["request_id"],
             "additionalProperties": False,
@@ -2273,12 +2825,16 @@ def _frame_to_mcp_content(frame: CapturedFrame) -> list[dict[str, Any]]:
     ]
 
 
-def _interactive_to_mcp_content(req: InteractiveCaptureRequest, popup_info: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def _interactive_to_mcp_content(
+    req: InteractiveCaptureRequest,
+    popup_info: dict[str, Any] | None = None,
+    ui_url: str | None = None,
+) -> list[dict[str, Any]]:
     if req.status == "completed":
         mode_label = {"single": "单张拍摄", "interval": f"间隔连拍（每 {req.chosen_interval_sec}s 共 {len(req.frames)} 张）", "latest": "复用最新帧"}.get(
             req.chosen_mode or "single", req.chosen_mode or "single"
         )
-        header = f"用户已在实时预览窗口确认拍摄（方式：{mode_label}，request_id={req.request_id}）"
+        header = f"用户已在实时预览工作台确认拍摄（方式：{mode_label}，request_id={req.request_id}）"
         if req.user_note:
             header += f"\n用户备注：{req.user_note}"
         blocks: list[dict[str, Any]] = [{"type": "text", "text": header}]
@@ -2287,7 +2843,7 @@ def _interactive_to_mcp_content(req: InteractiveCaptureRequest, popup_info: dict
         return blocks
 
     if req.status == "cancelled":
-        msg = f"用户已在实时预览窗口取消本次拍摄（request_id={req.request_id}）。"
+        msg = f"用户已在实时预览工作台取消本次拍摄（request_id={req.request_id}）。"
         if req.user_note:
             msg += f" 备注：{req.user_note}"
         msg += " 请尊重用户取消操作，不要擅自强制抓拍，询问用户下一步安排。"
@@ -2299,14 +2855,33 @@ def _interactive_to_mcp_content(req: InteractiveCaptureRequest, popup_info: dict
     if req.status == "failed":
         raise RuntimeError(f"交互拍摄执行失败：{req.error or '未知错误'}")
 
-    # Still pending or capturing after 45s wait window
-    payload = {
+    # Still pending or capturing after wait window (or user closed popup window)
+    resolved_url = ui_url or (popup_info or {}).get("url") or f"http://{DEFAULT_HOST}:{DEFAULT_PORT}/"
+    if req.status == "pending" and req.window_closed:
+        payload = {
+            "status": "window_closed",
+            "request_id": req.request_id,
+            "message": "预览小窗已关闭，本次拍摄尚未确认（若不再拍摄，相机将在几秒后自动释放给 MV Viewer）。",
+            "ui_url": resolved_url,
+            "next_action": (
+                f"请勿自动循环重弹窗口。立即告知用户预览小窗已关闭：若是误关，用户回复「重开」后请调用 "
+                f"capture_interactive_poll(request_id='{req.request_id}', reopen_popup=true) 即可重新弹出小窗并恢复原确认条；"
+                f"用户也可在本地直接按终端 O 键、双击 open-workbench.bat，或在 ViMo X 右侧「工具 → 浏览器」打开 {resolved_url} 恢复确认。"
+            ),
+        }
+        return [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]
+
+    payload: dict[str, Any] = {
         "status": "waiting" if req.status == "pending" else "capturing",
         "request_id": req.request_id,
-        "progress": f"{req.progress_done}/{req.progress_total}" if req.status == "capturing" else "等待用户在预览窗口点击确认或取消",
+        "progress": f"{req.progress_done}/{req.progress_total}" if req.status == "capturing" else "等待用户在工作台点击确认或取消",
         "popup": popup_info or {},
         "next_action": f"请调用 capture_interactive_poll(request_id='{req.request_id}') 继续等待用户操作完成，不要将此视为错误。",
     }
+    if req.status == "pending":
+        payload["embedded_hint"] = (
+            f"请在 ViMo X 右侧工作台点击「工具 → 浏览器」打开 {resolved_url} 即可在嵌入式画面中确认拍摄。"
+        )
     return [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]
 
 
@@ -2338,10 +2913,12 @@ class McpDispatcher:
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": "huaray-vimox-mcp", "version": VERSION},
                         "instructions": (
-                            "华睿工业相机实时预览、交互拍图与换件自动截屏 MCP 服务。"
-                            "推荐优先调用 capture_interactive 弹出实时确认窗口，让用户调整工件与参数后决定是否拍摄及拍摄方式；"
+                            "华睿工业相机 ViMo X 智能双模预览、交互拍图与换件自动截屏 MCP 服务。"
+                            "推荐优先调用 capture_interactive：若用户已在 ViMo X 右侧「工具 → 浏览器」或小窗中打开工作台则绝不重复弹窗（原地切出确认条），"
+                            "若尚未打开任何预览页则自动连接待机相机并在屏幕右侧贴边弹出纯黑极简置顶小窗，关闭小窗后约 3.5 秒自动释放相机以免占用 MV Viewer；"
                             "若用户需要换件后自动抓拍（变动后静止 1 秒自动截屏），调用 auto_swap_control（默认 mode='motion'，可配合 calibrate_bg 跳过空台面）再用 wait_next_capture 接收新图；"
-                            "若用户要求直接不弹窗抓拍或固定间隔连续监测，可调用 capture_control、get_latest_frame、wait_next_capture 或 get_recent_frames；"
+                            "若用户要求直接免确认抓拍或固定间隔连续监测，可调用 capture_control、get_latest_frame、wait_next_capture 或 get_recent_frames；"
+                            "若用户用完想立刻切回 MV Viewer 且工作台仍开着，可调用 camera_connect(action='disconnect') 立即释放相机句柄；"
                             "调用 camera_set_params 调节手动曝光、增益、纯硬件优先白平衡（auto_wb / wb_once）与去灰通透（dehaze）。"
                         ),
                     },
@@ -2424,23 +3001,26 @@ class McpDispatcher:
                 default_mode=args.get("default_mode", "single"),
                 default_count=args.get("default_count", 1),
                 default_interval_sec=args.get("default_interval_sec", 2.0),
-                auto_popup=args.get("auto_popup", True),
+                auto_popup=args.get("auto_popup"),
             )
             done_req = self.cam.wait_interactive_result(
                 req.request_id,
                 timeout_sec=args.get("timeout_sec", MCP_MAX_WAIT_SEC),
             )
-            return _interactive_to_mcp_content(done_req, popup_info)
+            return _interactive_to_mcp_content(done_req, popup_info, ui_url=self.cam.ui_url)
 
         if name == "capture_interactive_poll":
             request_id = str(args.get("request_id", "")).strip()
             if not request_id:
                 raise ValueError("缺少必填参数 request_id")
+            popup_info = None
+            if bool(args.get("reopen_popup", False)):
+                popup_info = self.cam.reopen_interactive(request_id)
             done_req = self.cam.wait_interactive_result(
                 request_id,
                 timeout_sec=args.get("timeout_sec", MCP_MAX_WAIT_SEC),
             )
-            return _interactive_to_mcp_content(done_req)
+            return _interactive_to_mcp_content(done_req, popup_info, ui_url=self.cam.ui_url)
 
         if name == "capture_control":
             action = args.get("action")
@@ -2588,12 +3168,12 @@ def make_handler(cam: CameraService, mcp: McpDispatcher):
 
             if path == "/api/status":
                 if query.get("ui", [""])[0] == "1":
-                    cam.note_ui_heartbeat()
+                    cam.note_ui_heartbeat(query.get("cid", [None])[0])
                 self._send_json(HTTPStatus.OK, cam.status())
                 return
 
             if path == "/api/interactive/current":
-                cam.note_ui_heartbeat()
+                cam.note_ui_heartbeat(query.get("cid", [None])[0])
                 self._send_json(HTTPStatus.OK, {"request": cam.get_active_interactive()})
                 return
 
@@ -2711,6 +3291,54 @@ def make_handler(cam: CameraService, mcp: McpDispatcher):
                     self._send_json(code, resp, headers)
                 return
 
+            if path == "/api/ui/closed":
+                query = urllib.parse.parse_qs(parsed.query)
+                cid = query.get("cid", [None])[0]
+                is_popup = query.get("popup", ["0"])[0] == "1"
+                had_gesture = query.get("gesture", ["1"])[0] == "1"
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    try:
+                        raw_body = self.rfile.read(length)
+                        parsed_b = json.loads(raw_body.decode("utf-8"))
+                        if isinstance(parsed_b, dict):
+                            if not cid:
+                                cid = parsed_b.get("cid")
+                            if "is_popup" in parsed_b:
+                                is_popup = bool(parsed_b.get("is_popup"))
+                            if "had_gesture" in parsed_b:
+                                had_gesture = bool(parsed_b.get("had_gesture"))
+                    except Exception:
+                        pass
+                cam.note_ui_closed(cid, is_popup=is_popup, had_gesture=had_gesture)
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            if path == "/api/window/pin":
+                try:
+                    pbody = self._read_json_body()
+                except Exception:
+                    pbody = {}
+                pinned_arg = pbody.get("pinned") if isinstance(pbody, dict) else None
+                res = cam.set_window_pinned(pinned=pinned_arg)
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/open_preview":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    try:
+                        self.rfile.read(length)
+                    except Exception:
+                        pass
+                try:
+                    cam.ensure_connected()
+                except Exception:
+                    pass
+                info = cam.open_preview()
+                self._send_json(HTTPStatus.OK, info)
+                return
+
             try:
                 body = self._read_json_body()
             except Exception as exc:
@@ -2781,6 +3409,11 @@ def make_handler(cam: CameraService, mcp: McpDispatcher):
                     req_id = str(body.get("request_id", "")).strip()
                     res = cam.cancel_interactive(request_id=req_id, note=body.get("note", ""))
                     self._send_json(HTTPStatus.OK, {"request": res, "status": cam.status()})
+                elif path == "/api/idle_release/config":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        cam.configure_idle_release(idle_release_sec=body.get("idle_release_sec")),
+                    )
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             except Exception as exc:
@@ -2797,11 +3430,61 @@ def main() -> None:
     parser.add_argument("--sim", action="store_true", help="Explicit simulator mode for hardware-free testing")
     parser.add_argument("--webcam", action="store_true", help="Use generic USB/built-in webcam (requires opencv-python)")
     parser.add_argument("--webcam-index", type=int, default=0, help="USB webcam device index (default: 0)")
-    parser.add_argument("--no-browser", action="store_true", help="Do not open preview window on startup")
-    parser.add_argument("--no-popup", action="store_true", help="Disable auto-launching browser window on interactive capture")
+    parser.add_argument(
+        "--lazy-connect",
+        action="store_true",
+        help="Do not open the camera at startup (standby mode so MV Viewer is unaffected until capture is requested)",
+    )
+    parser.add_argument(
+        "--idle-release",
+        type=float,
+        default=DEFAULT_IDLE_RELEASE_SEC,
+        help="Auto-release camera after N idle seconds when preview is closed and no auto capture is running (0 disables; default 15s)",
+    )
+    parser.add_argument(
+        "--open-browser",
+        action="store_true",
+        help="Explicitly launch right-docked preview mini-window on startup (disabled by default)",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Backward-compatible no-op flag (browser auto-open on startup is disabled by default)",
+    )
+    parser.add_argument(
+        "--no-popup",
+        action="store_true",
+        help="Disable launching external preview mini-windows even when capture_interactive or open_preview_window is called",
+    )
     parser.add_argument("--auto-start", action="store_true", help="Start fixed-interval capture automatically after connect")
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SEC, help="Default capture interval in seconds")
+    parser.add_argument("--log-file", default=None, help="Redirect stdout/stderr to a log file (for silent background autostart)")
     args = parser.parse_args()
+
+    # Guard stdout/stderr for silent pythonw / hidden VBS launches
+    log_path_str = args.log_file
+    if not log_path_str and (sys.stdout is None or sys.stderr is None):
+        log_dir = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "huaray-vimox-mcp"
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path_str = str(log_dir / "server.log")
+        except OSError:
+            log_path_str = None
+    if log_path_str:
+        try:
+            log_p = Path(log_path_str)
+            log_p.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = open(log_p, "a", encoding="utf-8", errors="replace", buffering=1)
+            sys.stdout = log_fh
+            sys.stderr = log_fh
+        except OSError:
+            pass
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(errors="replace")
+            except Exception:
+                pass
 
     backend = "sim" if args.sim else ("webcam" if args.webcam else "huaray")
     ui_url = f"http://{args.host}:{args.port}/"
@@ -2812,18 +3495,23 @@ def main() -> None:
         preferred_serial=args.serial,
         webcam_index=args.webcam_index,
         ui_url=ui_url,
-        allow_popup=not args.no_popup,
+        allow_auto_popup=not args.no_popup,
+        allow_explicit_popup=not args.no_popup,
+        idle_release_sec=args.idle_release,
     )
     cam.configure_capture(interval_sec=args.interval)
 
-    try:
-        st = cam.connect(serial=args.serial, backend=backend, webcam_index=args.webcam_index)
-        print(f"[OK] Camera connected: {st['device'].get('model')} ({st['device'].get('serial')})")
-        if args.auto_start:
-            cam.configure_capture(auto_capture=True)
-            print(f"[OK] Auto interval capture enabled (every {args.interval}s)")
-    except Exception as exc:
-        print(f"[WARN] Camera not connected yet (server is ready; click Connect in UI): {exc}")
+    if args.lazy_connect and not args.auto_start:
+        print(f"[OK] Standby mode (--lazy-connect, idle-release={args.idle_release:g}s): camera NOT occupied; MV Viewer works freely.")
+    else:
+        try:
+            st = cam.connect(serial=args.serial, backend=backend, webcam_index=args.webcam_index)
+            print(f"[OK] Camera connected: {st['device'].get('model')} ({st['device'].get('serial')})")
+            if args.auto_start:
+                cam.configure_capture(auto_capture=True)
+                print(f"[OK] Auto interval capture enabled (every {args.interval}s)")
+        except Exception as exc:
+            print(f"[WARN] Camera not connected yet (server is ready; click Connect in UI): {exc}")
 
     if not HAS_PIL:
         print("[TIP] Pillow is not installed; using pure-Python PNG fallback. Run `pip install pillow` for faster JPEG encoding.")
@@ -2831,21 +3519,55 @@ def main() -> None:
     mcp = McpDispatcher(cam)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(cam, mcp))
 
-    print("=" * 68)
-    print(f"  huaray-vimox-mcp v{VERSION} (Streamable HTTP MCP + Live Preview)")
-    print(f"  1. Live Preview UI : {ui_url}")
-    print(f"  2. ViMo X MCP URL  : {mcp_url}  (leave Bearer Token empty)")
-    print(f"  3. Capture Folder  : {CAPTURE_DIR}")
-    print("=" * 68)
+    print("=" * 72)
+    print(f"  huaray-vimox-mcp v{VERSION} (Smart Dual-Mode Workbench + MV Viewer Auto-Release)")
+    print(f"  1. ViMo X 嵌入式工作台：右侧工作台 → 工具 → 浏览器 → 打开 {ui_url}")
+    print(f"  2. 自动贴边小窗       ：未开右侧浏览器时，/huaray-snap 自动弹出右侧极简小窗")
+    print(f"  3. 误关小窗快速重开   ：在本窗口按 [O] 键 / 双击 open-workbench.bat / 对话回复「重开」")
+    print(f"  4. MV Viewer 零冲突   ：关闭小窗后自动释放相机（空闲阈值 {args.idle_release:g}s）")
+    print(f"  5. ViMo X MCP 地址    ：{mcp_url} （Token 留空）")
+    print(f"  6. Capture Folder     ：{CAPTURE_DIR}")
+    print("=" * 72)
 
-    if not args.no_browser:
+    if args.open_browser and not args.no_browser and not args.no_popup:
         threading.Timer(0.6, lambda: launch_preview_window(ui_url, app_mode=True)).start()
+
+    # Interactive console hotkey: press O or Enter anytime in the BAT CMD window to reopen the mini-window
+    stop_hotkeys = threading.Event()
+    if sys.platform == "win32" and not args.no_popup and sys.stdin is not None:
+        try:
+            is_tty = bool(sys.stdin.isatty())
+        except Exception:
+            is_tty = False
+        if is_tty:
+            def _console_hotkey_loop() -> None:
+                try:
+                    import msvcrt  # type: ignore
+                except Exception:
+                    return
+                while not stop_hotkeys.is_set():
+                    try:
+                        if msvcrt.kbhit():
+                            ch = msvcrt.getwch()
+                            if ch in ("o", "O", "\r"):
+                                try:
+                                    cam.ensure_connected()
+                                except Exception:
+                                    pass
+                                res = cam.open_preview()
+                                print(f"[UI] Reopened preview mini-window ({res.get('mode')}): {ui_url}")
+                    except Exception:
+                        return
+                    stop_hotkeys.wait(0.15)
+
+            threading.Thread(target=_console_hotkey_loop, name="console-hotkeys", daemon=True).start()
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down and releasing camera...")
     finally:
+        stop_hotkeys.set()
         server.server_close()
         cam.shutdown()
 

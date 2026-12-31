@@ -3,685 +3,2148 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>华睿工业相机实时预览与交互拍图 · ViMo X MCP</title>
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#09090B">
+  <title>华睿相机工作台 · ViMo X</title>
   <style>
     :root {
-      --bg: #0f1319;
-      --panel: #171d26;
-      --card: #1e2633;
-      --border: #2c3748;
-      --text: #e6edf7;
-      --muted: #8b9bb0;
-      --accent: #3b82f6;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --err: #ef4444;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
-      font-size: 13px;
-      height: 100vh;
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-    }
-    header {
-      height: 48px;
-      padding: 0 16px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      flex-shrink: 0;
-    }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
-    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--err); display: inline-block; flex-shrink: 0; }
-    .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
-    .mcp-pill {
-      display: flex; align-items: center; gap: 8px;
-      background: var(--card); border: 1px solid var(--border);
-      padding: 4px 10px; border-radius: 6px; font-size: 12px; color: var(--muted);
-    }
-    .mcp-pill code { color: #93c5fd; font-family: Consolas, monospace; }
-    .layout {
-      flex: 1;
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 340px;
-      min-height: 0;
-      min-width: 0;
-      overflow: hidden;
-    }
-    .stage {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      min-width: 0;
-      overflow: hidden;
-      background: #090c10;
+      --canvas: #09090B;
+      --surface: #111114;
+      --surface-elevated: #16161A;
+      --float-bg: rgba(18, 18, 22, 0.86);
+      --float-bg-strong: rgba(17, 17, 20, 0.94);
+      --hairline: rgba(255, 255, 255, 0.08);
+      --hairline-hover: rgba(255, 255, 255, 0.16);
+      --hairline-strong: rgba(255, 255, 255, 0.24);
+      --ink: #F4F4F5;
+      --ink-secondary: #B8B8C2;
+      --ink-muted: #8E8E98;
+      --ink-dim: #5E5E68;
+      --hover-fill: rgba(255, 255, 255, 0.07);
+      --active-fill: rgba(255, 255, 255, 0.12);
+      --live: #22C55E;
+      --amber: #F59E0B;
+      --danger: #EF4444;
+      --sans: "Microsoft YaHei UI", "PingFang SC", "SF Pro Text", system-ui, -apple-system, sans-serif;
+      --mono: Consolas, "SF Mono", ui-monospace, Menlo, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
     }
 
-    /* Interactive Capture Confirmation Bar */
-    .interactive-bar {
-      display: none;
-      background: linear-gradient(135deg, #162235 0%, #1a2434 100%);
-      border-bottom: 2px solid var(--accent);
-      padding: 12px 16px;
-      flex-shrink: 0;
-      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
-      animation: barPulse 2.2s ease-in-out infinite;
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
     }
-    .interactive-bar.active { display: flex; flex-direction: column; gap: 10px; }
-    .interactive-bar.capturing { border-bottom-color: var(--warn); animation: none; }
-    @keyframes barPulse {
-      0%, 100% { border-bottom-color: #3b82f6; }
-      50% { border-bottom-color: #60a5fa; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--canvas);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 12.5px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
     }
-    .ibar-top {
+
+    body {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
+      flex-direction: column;
     }
-    .ibar-title {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-weight: 600;
-      font-size: 13px;
-      color: #f8fafc;
-    }
-    .pill-live {
-      background: rgba(59, 130, 246, 0.22);
-      border: 1px solid #3b82f6;
-      color: #93c5fd;
-      font-size: 11px;
-      padding: 2px 7px;
-      border-radius: 999px;
-      font-weight: 600;
-    }
-    .pill-live.warn {
-      background: rgba(245, 158, 11, 0.2);
-      border-color: var(--warn);
-      color: #fcd34d;
-    }
-    .ibar-prompt {
-      color: #cbd5e1;
-      font-size: 12px;
-      background: rgba(15, 19, 25, 0.55);
-      border: 1px solid var(--border);
-      padding: 6px 10px;
-      border-radius: 6px;
-      line-height: 1.5;
-    }
-    .ibar-controls {
+
+    /* ==================== Top Bar (38px) ==================== */
+    .topbar {
+      height: 38px;
+      padding: 0 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--hairline);
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      flex-wrap: wrap;
+      flex-shrink: 0;
+      z-index: 12;
+      user-select: none;
     }
-    .mode-group {
+
+    .topbar-left {
       display: flex;
-      gap: 6px;
       align-items: center;
-      flex-wrap: wrap;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+      overflow: hidden;
     }
-    .mode-btn {
-      background: #101620;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      padding: 5px 10px;
-      border-radius: 6px;
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #4A4A54;
+      flex-shrink: 0;
+      transition: background 0.2s ease, box-shadow 0.2s ease;
+    }
+    .status-dot.on {
+      background: var(--live);
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.55);
+    }
+
+    .dev-label {
       font-size: 12px;
-      cursor: pointer;
+      font-weight: 500;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
     }
-    .mode-btn.selected {
-      background: rgba(59, 130, 246, 0.2);
-      border-color: var(--accent);
-      color: #dbeafe;
+    .dev-label.offline {
+      color: var(--ink-muted);
+      font-weight: 400;
+    }
+
+    .ver-tag {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10px;
+      color: var(--ink-muted);
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--hairline);
+      background: rgba(255, 255, 255, 0.025);
+      flex-shrink: 0;
+      letter-spacing: 0.02em;
+    }
+
+    .timed-chip {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10px;
+      color: var(--ink-secondary);
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      background: rgba(34, 197, 94, 0.10);
+      flex-shrink: 0;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .timed-chip:hover {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #FECACA;
+    }
+    .timed-chip.show { display: inline-flex; }
+    .timed-stop {
+      font-size: 12px;
+      line-height: 1;
+      opacity: 0.75;
+      margin-left: 1px;
+    }
+    .timed-chip i {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--live);
+      display: inline-block;
+      animation: pulseDot 1.6s ease-in-out infinite;
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .telemetry {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+    .telemetry b {
+      color: var(--ink);
+      font-weight: 500;
+    }
+    .tele-sep {
+      color: var(--ink-dim);
+      user-select: none;
+    }
+
+    .bar-divider {
+      width: 1px;
+      height: 14px;
+      background: var(--hairline);
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      color: var(--ink-muted);
+      cursor: pointer;
+      transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+      flex-shrink: 0;
+    }
+    .icon-btn:hover {
+      color: var(--ink);
+      background: var(--hover-fill);
+    }
+    .icon-btn.active {
+      color: var(--ink);
+      background: var(--active-fill);
+      border-color: var(--hairline-hover);
+    }
+    .icon-btn svg {
+      width: 15px;
+      height: 15px;
+      display: block;
+    }
+
+    .zoom-pill {
+      display: none;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--hairline-hover);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+      cursor: pointer;
+      transition: background 0.15s ease;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .zoom-pill.show { display: inline-flex; }
+    .zoom-pill:hover { background: rgba(255, 255, 255, 0.15); }
+
+    /* ==================== Full-Bleed Viewfinder Canvas ==================== */
+    .viewport {
+      flex: 1;
+      position: relative;
+      min-height: 0;
+      min-width: 0;
+      overflow: hidden;
+      background-color: var(--canvas);
+      background-image: radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+      background-size: 20px 20px;
+      user-select: none;
+      touch-action: none;
+    }
+    .viewport.can-pan { cursor: grab; }
+    .viewport.panning { cursor: grabbing; }
+
+    .canvas-transform {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transform-origin: center center;
+      will-change: transform;
+    }
+
+    #liveImg {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      display: none;
+      pointer-events: none;
+      -webkit-user-drag: none;
+    }
+
+    /* Hairline Optical Center Crosshair Reticle */
+    .reticle-overlay {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      display: none;
+      z-index: 4;
+    }
+    .reticle-overlay.show { display: block; }
+    .reticle-overlay svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    /* Pixel-Exact Bounding Box Overlay (screen-space, unscaled crisp 1.5px stroke) */
+    .bbox-overlay {
+      position: absolute;
+      border: 1.5px solid var(--live);
+      border-radius: 3px;
+      pointer-events: none;
+      display: none;
+      z-index: 5;
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(34, 197, 94, 0.14);
+    }
+    .bbox-overlay.partial {
+      border-color: var(--amber);
+      border-style: dashed;
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+    }
+    .bbox-tag {
+      position: absolute;
+      top: -21px;
+      left: -1.5px;
+      background: rgba(9, 9, 11, 0.88);
+      color: var(--ink);
+      border: 1px solid rgba(34, 197, 94, 0.65);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+      line-height: 1.3;
+      padding: 1px 6px;
+      border-radius: 3px;
+      white-space: nowrap;
+    }
+    .bbox-overlay.partial .bbox-tag {
+      border-color: rgba(245, 158, 11, 0.75);
+      color: #FDE68A;
+    }
+
+    /* Shutter Flash */
+    .shutter-flash {
+      position: absolute;
+      inset: 0;
+      background: #FFFFFF;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 8;
+    }
+    .shutter-flash.flash {
+      animation: shutterPulse 180ms ease-out forwards;
+    }
+    @keyframes shutterPulse {
+      0% { opacity: 0.24; }
+      100% { opacity: 0; }
+    }
+
+    /* Clean Minimal Disconnected Empty State */
+    .empty-state {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 24px;
+      text-align: center;
+      z-index: 6;
+    }
+    .empty-icon {
+      width: 42px;
+      height: 42px;
+      border-radius: 10px;
+      border: 1px solid var(--hairline);
+      background: rgba(255, 255, 255, 0.025);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--ink-dim);
+      margin-bottom: 2px;
+    }
+    .empty-icon svg {
+      width: 20px;
+      height: 20px;
+    }
+    .empty-title {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+    }
+    .empty-sub {
+      font-size: 11.5px;
+      color: var(--ink-dim);
+      max-width: 280px;
+    }
+
+    /* Floating Error & Toast Pills (Top Center inside Viewport) */
+    .top-stack {
+      position: absolute;
+      top: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      width: min(440px, calc(100% - 24px));
+      pointer-events: none;
+      z-index: 19;
+    }
+
+    .err-pill {
+      display: none;
+      align-items: flex-start;
+      gap: 8px;
+      max-width: 100%;
+      padding: 7px 10px;
+      border-radius: var(--radius-md);
+      background: rgba(26, 12, 14, 0.92);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid rgba(239, 68, 68, 0.42);
+      color: #FCA5A5;
+      font-size: 11.5px;
+      line-height: 1.45;
+      word-break: break-word;
+      pointer-events: auto;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+    }
+    .err-pill.show { display: flex; }
+    .err-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--danger);
+      margin-top: 5px;
+      flex-shrink: 0;
+    }
+    .err-text { flex: 1; min-width: 0; }
+    .err-close {
+      background: transparent;
+      border: none;
+      color: rgba(252, 165, 165, 0.7);
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 14px;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+    .err-close:hover { color: #FECACA; }
+
+    .toast {
+      display: none;
+      align-items: center;
+      gap: 7px;
+      max-width: 100%;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--float-bg-strong);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--hairline-hover);
+      color: var(--ink);
+      font-size: 11.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      pointer-events: auto;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    }
+    .toast.show { display: inline-flex; }
+    .toast-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--live);
+      flex-shrink: 0;
+    }
+
+    /* ==================== Shared Button Primitives ==================== */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--hairline);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease, opacity 0.14s ease;
+    }
+    .btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: var(--hairline-hover);
+    }
+    .btn:active:not(:disabled) { transform: scale(0.98); }
+    .btn:disabled {
+      opacity: 0.38;
+      cursor: not-allowed;
+    }
+    .btn svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    .btn-primary {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: var(--canvas);
       font-weight: 600;
     }
+    .btn-primary:hover:not(:disabled) {
+      background: #FFFFFF;
+      border-color: #FFFFFF;
+    }
+
+    .btn-ghost {
+      background: transparent;
+      border-color: var(--hairline);
+      color: var(--ink-secondary);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      color: var(--ink);
+      background: var(--hover-fill);
+      border-color: var(--hairline-hover);
+    }
+
+    .btn-danger-ghost {
+      background: rgba(239, 68, 68, 0.08);
+      border-color: rgba(239, 68, 68, 0.28);
+      color: #FCA5A5;
+    }
+    .btn-danger-ghost:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.48);
+      color: #FECACA;
+    }
+
+    .btn-sm {
+      height: 26px;
+      padding: 0 9px;
+      font-size: 11.5px;
+    }
+
+    /* ==================== Floating Auto-Swap Status Chip ==================== */
+    .swap-float-chip {
+      position: absolute;
+      bottom: 68px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: none;
+      align-items: center;
+      gap: 7px;
+      max-width: calc(100% - 28px);
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: var(--float-bg);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--hairline);
+      color: var(--ink-secondary);
+      font-size: 11.5px;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      z-index: 14;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+      pointer-events: auto;
+    }
+    .swap-float-chip.show { display: inline-flex; }
+    body.has-interactive .swap-float-chip { display: none; }
+    .swap-chip-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--live);
+      flex-shrink: 0;
+    }
+    .swap-chip-dot.amber { background: var(--amber); }
+    .swap-chip-dot.muted { background: var(--ink-muted); }
+    .swap-stale-link {
+      color: #FCD34D;
+      margin-left: 4px;
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      font-family: var(--sans);
+    }
+
+    /* ==================== Floating Bottom Dock (Strictly 4 Buttons) ==================== */
+    .dock {
+      position: absolute;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      max-width: calc(100% - 20px);
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 999px;
+      background: var(--float-bg);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--hairline);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+      z-index: 15;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+    body.has-interactive .dock {
+      opacity: 0;
+      pointer-events: none;
+      transform: translateX(-50%) translateY(10px);
+    }
+
+    .dock-btn {
+      position: relative;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+    }
+    .dock-btn:hover {
+      background: var(--hover-fill);
+      color: var(--ink);
+    }
+    .dock-btn:active { transform: scale(0.97); }
+    .dock-btn svg {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+
+    /* Button 1: Crisp White Shutter */
+    .dock-btn.shutter {
+      background: var(--ink);
+      color: var(--canvas);
+      font-weight: 600;
+      padding: 0 14px;
+    }
+    .dock-btn.shutter:hover {
+      background: #FFFFFF;
+      color: var(--canvas);
+    }
+
+    /* Button 2: Auto-Swap active + bottom hairline countdown */
+    .dock-btn.active {
+      background: var(--active-fill);
+      border-color: var(--hairline-hover);
+      color: var(--ink);
+    }
+    .dock-indicator {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--live);
+      display: none;
+      flex-shrink: 0;
+    }
+    .dock-btn.swap-on .dock-indicator { display: inline-block; }
+    .dock-btn.swap-counting .dock-indicator { background: var(--amber); }
+
+    .dock-progress {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      height: 2px;
+      width: 0%;
+      background: var(--amber);
+      transition: width 0.16s linear;
+      pointer-events: none;
+    }
+
+    /* ==================== AI Interactive Capture Floating Bar ==================== */
+    .interactive-bar {
+      position: absolute;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%) translateY(12px);
+      width: min(560px, calc(100% - 24px));
+      padding: 10px 12px;
+      border-radius: var(--radius-lg);
+      background: rgba(16, 16, 20, 0.92);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      box-shadow: 0 16px 44px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 16;
+      opacity: 0;
+      transition: opacity 0.18s ease, transform 0.18s ease, border-color 0.2s ease;
+    }
+    .interactive-bar.active {
+      display: flex;
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+    .interactive-bar.capturing {
+      border-color: rgba(245, 158, 11, 0.45);
+    }
+
+    .ibar-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ibar-head-left {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+    .ibar-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--hairline-hover);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--ink);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+    .ibar-pill-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--live);
+      animation: pulseDot 1.4s ease-in-out infinite;
+    }
+    .ibar-pill.warn {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.12);
+      color: #FDE68A;
+    }
+    .ibar-pill.warn .ibar-pill-dot {
+      background: var(--amber);
+    }
+
+    .ibar-prompt {
+      font-size: 12px;
+      color: var(--ink);
+      line-height: 1.45;
+      min-width: 0;
+      word-break: break-word;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .ibar-tools {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .ibar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .segmented {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--hairline);
+      gap: 2px;
+    }
+    .seg-btn {
+      height: 24px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--ink-muted);
+      font-family: var(--sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .seg-btn:hover { color: var(--ink); }
+    .seg-btn.selected {
+      background: rgba(255, 255, 255, 0.14);
+      color: var(--ink);
+    }
+
     .burst-opts {
       display: none;
       align-items: center;
       gap: 6px;
-      background: rgba(15, 19, 25, 0.65);
-      border: 1px solid var(--border);
-      padding: 3px 8px;
-      border-radius: 6px;
-      font-size: 12px;
-      color: var(--muted);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
     }
     .burst-opts.show { display: inline-flex; }
-    .burst-opts input { width: 58px; padding: 3px 5px; }
-    .ibar-bottom {
+    .burst-opts input {
+      width: 48px;
+      height: 24px;
+      padding: 0 5px;
+    }
+
+    .ibar-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
+      gap: 6px;
     }
     .note-input {
       flex: 1;
-      min-width: 180px;
-      background: #10151d;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 10px;
+      min-width: 0;
+      height: 30px;
+      padding: 0 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--hairline);
+      background: rgba(9, 9, 11, 0.65);
+      color: var(--ink);
+      font-family: var(--sans);
       font-size: 12px;
+      outline: none;
+      transition: border-color 0.15s ease;
     }
-    .progress-wrap {
+    .note-input::placeholder { color: var(--ink-dim); }
+    .note-input:focus { border-color: var(--hairline-strong); }
+
+    .kbd-hint {
+      font-family: var(--mono);
+      font-size: 10px;
+      opacity: 0.6;
+      margin-left: 2px;
+    }
+
+    .ibar-progress {
       display: none;
       align-items: center;
       gap: 10px;
-      width: 100%;
+      padding-top: 2px;
     }
-    .progress-wrap.show { display: flex; }
+    .ibar-progress.show { display: flex; }
+    .ibar-progress-text {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      color: #FDE68A;
+      white-space: nowrap;
+    }
     .progress-track {
       flex: 1;
-      height: 8px;
-      background: #0f1319;
-      border: 1px solid var(--border);
+      height: 4px;
       border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
       overflow: hidden;
     }
     .progress-fill {
       height: 100%;
       width: 0%;
-      background: linear-gradient(90deg, #3b82f6, #22c55e);
-      transition: width 0.25s ease;
+      background: var(--amber);
+      border-radius: 999px;
+      transition: width 0.22s ease;
     }
 
-    .viewport {
-      flex: 1;
-      position: relative;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-      min-height: 0;
-      min-width: 0;
-    }
-    .viewport img {
-      max-width: 100%;
-      max-height: 100%;
-      object-fit: contain;
-      display: none;
-    }
-    .viewport-stage {
-      position: relative;
-      display: inline-flex;
-      max-width: 100%;
-      max-height: 100%;
-      align-items: center;
-      justify-content: center;
-    }
-    .bbox-overlay {
+    /* ==================== Exposure Floating Popover ==================== */
+    .exp-popover {
       position: absolute;
-      border: 2px solid #22c55e;
-      border-radius: 4px;
-      pointer-events: none;
-      display: none;
-      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), inset 0 0 10px rgba(34, 197, 94, 0.12);
-    }
-    .bbox-overlay.partial {
-      border-color: #f59e0b;
-      border-style: dashed;
-      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
-    }
-    .bbox-tag {
-      position: absolute;
-      top: -20px;
-      left: -2px;
-      background: rgba(15, 19, 25, 0.86);
-      color: #dcfce7;
-      border: 1px solid #22c55e;
-      font-size: 11px;
-      padding: 1px 6px;
-      border-radius: 3px;
-      white-space: nowrap;
-      font-family: Consolas, monospace;
-    }
-    .bbox-overlay.partial .bbox-tag {
-      color: #fef3c7;
-      border-color: #f59e0b;
-    }
-    .swap-status {
-      font-size: 12px;
-      color: #cbd5e1;
-      background: #10151d;
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 6px 8px;
-      line-height: 1.45;
-    }
-    .swap-bar-track {
-      height: 6px;
-      background: #0f1319;
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      overflow: hidden;
-    }
-    .swap-bar-fill {
-      height: 100%;
-      width: 0%;
-      background: linear-gradient(90deg, #3b82f6, #22c55e);
-      transition: width 0.18s linear;
-    }
-    .viewport .empty {
-      color: var(--muted);
-      text-align: center;
-      line-height: 1.8;
-      padding: 20px;
-    }
-    .hud {
-      position: absolute;
-      top: 10px;
-      left: 12px;
-      background: rgba(15, 19, 25, 0.8);
-      border: 1px solid var(--border);
-      padding: 5px 10px;
-      border-radius: 6px;
-      font-family: Consolas, monospace;
-      font-size: 12px;
-      color: #cbd5e1;
-      display: flex;
-      gap: 14px;
-      pointer-events: none;
-    }
-    .toast {
-      position: absolute;
-      bottom: 14px;
+      bottom: 64px;
       left: 50%;
-      transform: translateX(-50%);
-      background: rgba(22, 101, 52, 0.94);
-      border: 1px solid #22c55e;
-      color: #dcfce7;
-      padding: 7px 14px;
-      border-radius: 6px;
-      font-size: 12px;
+      width: min(312px, calc(100% - 24px));
+      padding: 12px;
+      border-radius: var(--radius-lg);
+      background: var(--float-bg-strong);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
       display: none;
-      z-index: 15;
+      flex-direction: column;
+      gap: 11px;
+      z-index: 21;
     }
-    .strip {
-      height: 124px;
-      background: var(--panel);
-      border-top: 1px solid var(--border);
-      padding: 8px 12px;
+    .exp-popover.show { display: flex; }
+
+    .param-block {
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      flex-shrink: 0;
-      min-width: 0;
-      overflow: hidden;
+      gap: 7px;
     }
-    .strip-head {
+    .param-head {
       display: flex;
+      align-items: center;
       justify-content: space-between;
-      color: var(--muted);
-      font-size: 12px;
-    }
-    .thumbs {
-      display: flex;
       gap: 8px;
+    }
+    .param-title {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .param-name {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink);
+    }
+    .param-range {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10px;
+      color: var(--ink-dim);
+    }
+
+    .num-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: rgba(9, 9, 11, 0.72);
+      border: 1px solid var(--hairline);
+      border-radius: var(--radius-sm);
+      padding: 0 7px;
+      height: 26px;
+      transition: border-color 0.15s ease;
+    }
+    .num-wrap:focus-within { border-color: var(--hairline-strong); }
+    .num-wrap input {
+      width: 66px;
+      border: none;
+      background: transparent;
+      color: var(--ink);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      text-align: right;
+      outline: none;
+      padding: 0;
+    }
+    .num-unit {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-dim);
+      user-select: none;
+    }
+
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 4px;
+    }
+    .preset-btn {
+      height: 24px;
+      padding: 0;
+      border-radius: 5px;
+      border: 1px solid var(--hairline);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--ink-muted);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    .preset-btn:hover {
+      background: var(--hover-fill);
+      color: var(--ink);
+    }
+    .preset-btn.active {
+      background: rgba(255, 255, 255, 0.14);
+      border-color: var(--hairline-strong);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .hairline-sep {
+      height: 1px;
+      background: var(--hairline);
+      width: 100%;
+    }
+
+    /* Monochrome Precision Range Slider */
+    input[type="range"].precision-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 18px;
+      background: transparent;
+      cursor: pointer;
+      margin: 0;
+      --pct: 0%;
+    }
+    input[type="range"].precision-slider:focus { outline: none; }
+    input[type="range"].precision-slider::-webkit-slider-runnable-track {
+      height: 2px;
+      border-radius: 999px;
+      background: linear-gradient(
+        to right,
+        var(--ink) 0%,
+        var(--ink) var(--pct),
+        rgba(255, 255, 255, 0.16) var(--pct),
+        rgba(255, 255, 255, 0.16) 100%
+      );
+    }
+    input[type="range"].precision-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--ink);
+      border: 1.5px solid var(--canvas);
+      margin-top: -5px;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+      transition: transform 0.1s ease;
+    }
+    input[type="range"].precision-slider:hover::-webkit-slider-thumb,
+    input[type="range"].precision-slider:active::-webkit-slider-thumb {
+      transform: scale(1.18);
+    }
+    input[type="range"].precision-slider::-moz-range-track {
+      height: 2px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.16);
+    }
+    input[type="range"].precision-slider::-moz-range-progress {
+      height: 2px;
+      border-radius: 999px;
+      background: var(--ink);
+    }
+    input[type="range"].precision-slider::-moz-range-thumb {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--ink);
+      border: 1.5px solid var(--canvas);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+    }
+
+    /* Compact Numeric & Select Controls */
+    input[type="number"].field-num,
+    select.field-select {
+      height: 28px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--hairline);
+      background: rgba(9, 9, 11, 0.72);
+      color: var(--ink);
+      font-size: 12px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    input[type="number"].field-num {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+    }
+    input[type="number"].field-num:focus,
+    select.field-select:focus {
+      border-color: var(--hairline-strong);
+    }
+    select.field-select {
+      width: 100%;
+      font-family: var(--sans);
+      appearance: none;
+      padding-right: 26px;
+      cursor: pointer;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238E8E98' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 8px center;
+    }
+    select.field-select option {
+      background: #141418;
+      color: var(--ink);
+    }
+
+    /* ==================== Recent Captures Corner Stack Badge & Filmstrip ==================== */
+    .recent-badge {
+      position: absolute;
+      bottom: 16px;
+      left: 14px;
+      width: 44px;
+      height: 34px;
+      padding: 0;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      border-radius: 6px;
+      background: var(--surface);
+      cursor: pointer;
+      display: none;
+      z-index: 15;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.55);
+      transition: transform 0.14s ease, border-color 0.14s ease, opacity 0.16s ease;
+    }
+    .recent-badge.show { display: block; }
+    .recent-badge::before {
+      content: "";
+      position: absolute;
+      inset: -3px 3px 3px -3px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      background: rgba(24, 24, 28, 0.75);
+      z-index: -1;
+      pointer-events: none;
+    }
+    .recent-badge:hover {
+      border-color: rgba(255, 255, 255, 0.45);
+      transform: translateY(-1px);
+    }
+    .recent-badge.pulse {
+      animation: badgePop 260ms ease-out;
+    }
+    @keyframes badgePop {
+      0% { transform: scale(1); }
+      45% { transform: scale(1.1); }
+      100% { transform: scale(1); }
+    }
+    .recent-badge img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      border-radius: 5px;
+      display: block;
+    }
+    .recent-count {
+      position: absolute;
+      top: -7px;
+      right: -7px;
+      min-width: 18px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: var(--ink);
+      color: var(--canvas);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 9.5px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+    }
+
+    .filmstrip-popover {
+      position: absolute;
+      bottom: 60px;
+      left: 14px;
+      width: min(500px, calc(100% - 28px));
+      padding: 9px 10px;
+      border-radius: var(--radius-lg);
+      background: var(--float-bg-strong);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+      display: none;
+      flex-direction: column;
+      gap: 7px;
+      z-index: 20;
+    }
+    .filmstrip-popover.show { display: flex; }
+
+    .filmstrip-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .filmstrip-head b {
+      color: var(--ink);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-weight: 500;
+    }
+
+    .filmstrip-track {
+      display: flex;
+      gap: 7px;
       overflow-x: auto;
       overflow-y: hidden;
-      padding-bottom: 4px;
-      flex: 1;
-      min-width: 0;
-      align-items: center;
+      padding-bottom: 3px;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
     }
-    .thumb {
-      width: 112px;
-      height: 80px;
-      border: 1px solid var(--border);
-      border-radius: 5px;
+    .filmstrip-track::-webkit-scrollbar { height: 4px; }
+    .filmstrip-track::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.18);
+      border-radius: 999px;
+    }
+
+    .film-item {
+      width: 92px;
+      height: 64px;
+      border-radius: 6px;
+      border: 1px solid var(--hairline);
       overflow: hidden;
       position: relative;
       flex-shrink: 0;
       cursor: pointer;
       background: #000;
+      transition: border-color 0.14s ease, transform 0.12s ease;
     }
-    .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-    .thumb span {
-      position: absolute; left: 0; right: 0; bottom: 0;
-      background: rgba(0, 0, 0, 0.74);
-      font-size: 10px; padding: 2px 4px; color: #e2e8f0;
-      font-family: Consolas, monospace;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    .film-item:hover {
+      border-color: rgba(255, 255, 255, 0.45);
+      transform: translateY(-1px);
     }
-    aside {
-      background: var(--panel);
-      border-left: 1px solid var(--border);
-      padding: 12px;
-      overflow-y: auto;
-      overflow-x: hidden;
-      min-width: 0;
+    .film-item img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .film-item span {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 2px 5px;
+      background: linear-gradient(transparent, rgba(0, 0, 0, 0.85));
+      color: var(--ink);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 9.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* ==================== Slide-Over Frosted Settings Drawer ==================== */
+    .drawer-scrim {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.48);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+      z-index: 25;
+    }
+    .drawer-scrim.show {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(320px, 90vw);
+      background: var(--float-bg-strong);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      border-left: 1px solid var(--hairline);
       display: flex;
       flex-direction: column;
-      gap: 11px;
+      transform: translateX(100%);
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+      z-index: 26;
+      box-shadow: -16px 0 44px rgba(0, 0, 0, 0.6);
     }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 11px 12px;
+    .drawer.open { transform: translateX(0); }
+
+    .drawer-header {
+      height: 44px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--hairline);
       display: flex;
-      flex-direction: column;
-      gap: 9px;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
     }
-    .card h3 {
-      margin: 0;
+    .drawer-title {
       font-size: 13px;
       font-weight: 600;
-      color: #f1f5f9;
+      color: var(--ink);
+      letter-spacing: 0.01em;
+    }
+
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      overflow-x: hidden;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+    }
+    .drawer-body::-webkit-scrollbar { width: 5px; }
+    .drawer-body::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+    }
+
+    .drawer-section {
+      padding: 14px;
+      border-bottom: 1px solid var(--hairline);
       display: flex;
-      justify-content: space-between;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .drawer-section:last-child { border-bottom: none; }
+
+    .section-head {
+      display: flex;
       align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
-    .row { display: flex; gap: 8px; align-items: center; }
-    .field { display: flex; flex-direction: column; gap: 5px; }
-    .field-top { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; }
-    input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
-    input[type="number"], select {
-      background: #10151d;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 5px 7px;
-      font-size: 12px;
+    .section-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      letter-spacing: 0.04em;
     }
-    input[type="number"] { width: 94px; text-align: right; font-family: Consolas, monospace; }
-    select { width: 100%; }
-    button {
-      background: #273244;
-      color: var(--text);
-      border: 1px solid #384760;
-      border-radius: 6px;
-      padding: 6px 11px;
+    .section-meta {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+      color: var(--ink-muted);
+    }
+    .section-meta.live { color: var(--live); }
+    .section-meta.amber { color: var(--amber); }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .field-col {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .field-caption {
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .spec-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-top: 2px;
+    }
+    .spec-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 11.5px;
+    }
+    .spec-key {
+      color: var(--ink-dim);
+      flex-shrink: 0;
+    }
+    .spec-val {
+      color: var(--ink-secondary);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: right;
+      min-width: 0;
+    }
+
+    /* Monochrome Toggle Switch */
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .switch-text {
       font-size: 12px;
+      color: var(--ink);
+    }
+    .switch {
+      position: relative;
+      width: 32px;
+      height: 18px;
+      border-radius: 999px;
+      border: 1px solid var(--hairline-hover);
+      background: rgba(255, 255, 255, 0.08);
+      cursor: pointer;
+      padding: 0;
+      flex-shrink: 0;
+      transition: background 0.16s ease, border-color 0.16s ease;
+    }
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--ink-muted);
+      transition: transform 0.16s ease, background 0.16s ease;
+    }
+    .switch.on {
+      background: var(--ink);
+      border-color: var(--ink);
+    }
+    .switch.on::after {
+      transform: translateX(14px);
+      background: var(--canvas);
+    }
+
+    /* Subtle Checkbox */
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+    .check-row input[type="checkbox"] {
+      width: 14px;
+      height: 14px;
+      margin: 0;
+      accent-color: var(--ink);
       cursor: pointer;
     }
-    button:hover { background: #324056; }
-    button.primary { background: var(--accent); border-color: #2563eb; color: #fff; font-weight: 600; }
-    button.primary:hover { background: #2563eb; }
-    button.danger { background: #7f1d1d; border-color: #b91c1c; color: #fee2e2; }
-    button.danger:hover { background: #991b1b; }
-    button.ok { background: #166534; border-color: #15803d; color: #dcfce7; font-weight: 600; }
-    button.ok:hover { background: #15803d; }
-    button.mini { padding: 3px 7px; font-size: 11px; }
-    .presets { display: flex; flex-wrap: wrap; gap: 5px; }
-    .err-box {
-      background: rgba(239, 68, 68, 0.14);
-      border: 1px solid rgba(239, 68, 68, 0.45);
-      color: #fca5a5;
-      padding: 7px 9px;
-      border-radius: 6px;
-      font-size: 12px;
+
+    .diag-line {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+      color: var(--ink-dim);
+      line-height: 1.45;
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid var(--hairline);
+      word-break: break-word;
+    }
+    .diag-stale {
+      color: #FCD34D;
+      font-family: var(--sans);
+      margin-top: 3px;
+      display: block;
+    }
+
+    .mcp-box {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 4px 4px 9px;
+      border-radius: var(--radius-sm);
+      background: rgba(9, 9, 11, 0.72);
+      border: 1px solid var(--hairline);
+    }
+    .mcp-box code {
+      flex: 1;
+      min-width: 0;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: text;
+    }
+
+    /* ==================== Full-Screen Lightbox Viewer ==================== */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      background: rgba(6, 6, 8, 0.92);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
       display: none;
-      word-break: break-all;
-      line-height: 1.5;
+      flex-direction: column;
+      z-index: 40;
     }
-    .kv { font-size: 12px; color: var(--muted); line-height: 1.7; }
-    .kv b { color: var(--text); font-weight: 500; }
-    .modal {
-      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.84);
-      display: none; align-items: center; justify-content: center; z-index: 30;
+    .lightbox.show { display: flex; }
+
+    .lightbox-bar {
+      height: 44px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
     }
-    .modal img { max-width: 90vw; max-height: 88vh; border: 1px solid var(--border); }
+    .lightbox-meta {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+    .lightbox-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .lightbox-stage {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      position: relative;
+    }
+    .lightbox-stage img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      border: 1px solid var(--hairline);
+      border-radius: 4px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.7);
+    }
+
+    /* ==================== Narrow-Pane Responsive Tuning (460px ViMo X Browser) ==================== */
+    @media (max-width: 560px) {
+      .topbar { padding: 0 9px; gap: 6px; }
+      .telemetry { gap: 4px; font-size: 10.5px; }
+      .dock { padding: 4px; gap: 3px; }
+      .dock-btn { padding: 0 10px; font-size: 11.5px; gap: 5px; }
+      .dock-btn.shutter { padding: 0 12px; }
+      .recent-badge { left: 10px; bottom: 16px; }
+      .filmstrip-popover { left: 10px; width: calc(100% - 20px); }
+      .kbd-hint { display: none; }
+    }
+
+    @media (max-width: 410px) {
+      .dock-btn .label-settings { display: none; }
+      .dock-btn#btnSettingsDock { width: 34px; padding: 0; }
+    }
+
+    @media (max-width: 720px) {
+      body.has-interactive .recent-badge {
+        opacity: 0;
+        pointer-events: none;
+      }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <span id="statusDot" class="dot"></span>
-      <span>华睿工业相机工作台</span>
-      <span id="verBadge" style="color:#93c5fd;font-family:Consolas,monospace;font-size:11px;background:#1e2633;border:1px solid #2c3748;padding:1px 6px;border-radius:4px;">v1.2.3</span>
-      <span id="devBadge" style="color:var(--muted);font-weight:400;font-size:12px;">未连接</span>
+
+  <!-- Ultra-Thin Single-Row Top Bar (38px) -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <span id="statusDot" class="status-dot" title="连接状态"></span>
+      <span id="devBadge" class="dev-label offline">未连接</span>
+      <span id="verBadge" class="ver-tag">v1.3.0</span>
+      <button id="timedChip" type="button" class="timed-chip" onclick="toggleAuto()" title="定时连续抓拍运行中 — 点击立即停止"><i></i><span id="timedChipText">2.0s</span><span class="timed-stop">&times;</span></button>
     </div>
-    <div class="mcp-pill">
-      <span>ViMo X MCP 地址：</span>
-      <code id="mcpUrl">http://127.0.0.1:8765/mcp</code>
-      <button class="mini" onclick="copyMcp()">复制</button>
+
+    <div class="topbar-right">
+      <div class="telemetry" aria-label="实时遥测">
+        <span><b id="hudFps">0.0</b> FPS</span>
+        <span class="tele-sep">·</span>
+        <span id="hudExpWrap" title="曝光时间"><b id="hudExp">10ms</b></span>
+        <span class="tele-sep">·</span>
+        <span title="增益">G<b id="hudGain">1.0</b></span>
+      </div>
+      <span class="bar-divider"></span>
+      <button id="zoomResetBtn" class="zoom-pill" onclick="resetZoom()" title="点击重置缩放至 100%">100%</button>
+      <button id="pinBtn" class="icon-btn active" onclick="toggleWindowPin()" title="窗口置顶（图钉）：开启后点其他窗口也不会被遮挡">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 17v5"></path>
+          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+        </svg>
+      </button>
+      <button id="reticleBtn" class="icon-btn" onclick="toggleReticle()" title="中心十字准星">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="7"></circle>
+          <line x1="12" y1="2" x2="12" y2="7"></line>
+          <line x1="12" y1="17" x2="12" y2="22"></line>
+          <line x1="2" y1="12" x2="7" y2="12"></line>
+          <line x1="17" y1="12" x2="22" y2="12"></line>
+        </svg>
+      </button>
     </div>
   </header>
 
-  <div class="layout">
-    <section class="stage">
-      <!-- Interactive Capture Decision Drawer -->
-      <div id="interactiveBar" class="interactive-bar">
-        <div class="ibar-top">
-          <div class="ibar-title">
-            <span id="ibarPill" class="pill-live">AI 请求拍图</span>
-            <span id="ibarHeading">请调整工件与右侧曝光/增益，确认拍摄方式后回传</span>
+  <!-- Full-Bleed Viewfinder Canvas -->
+  <main id="viewport" class="viewport">
+    <div id="canvasTransform" class="canvas-transform">
+      <img id="liveImg" alt="实时画面">
+    </div>
+
+    <!-- Hairline Center Crosshair Reticle -->
+    <div id="reticleOverlay" class="reticle-overlay" aria-hidden="true">
+      <svg viewBox="0 0 1000 1000" preserveAspectRatio="none">
+        <line x1="500" y1="0" x2="500" y2="478" stroke="rgba(255,255,255,0.22)" stroke-width="1" vector-effect="non-scaling-stroke"></line>
+        <line x1="500" y1="522" x2="500" y2="1000" stroke="rgba(255,255,255,0.22)" stroke-width="1" vector-effect="non-scaling-stroke"></line>
+        <line x1="0" y1="500" x2="478" y2="500" stroke="rgba(255,255,255,0.22)" stroke-width="1" vector-effect="non-scaling-stroke"></line>
+        <line x1="522" y1="500" x2="1000" y2="500" stroke="rgba(255,255,255,0.22)" stroke-width="1" vector-effect="non-scaling-stroke"></line>
+      </svg>
+      <svg style="position:absolute;left:50%;top:50%;width:44px;height:44px;transform:translate(-50%,-50%);" viewBox="0 0 44 44">
+        <circle cx="22" cy="22" r="14" fill="none" stroke="rgba(255,255,255,0.28)" stroke-width="1"></circle>
+        <circle cx="22" cy="22" r="1.5" fill="rgba(255,255,255,0.65)"></circle>
+      </svg>
+    </div>
+
+    <!-- Pixel-Exact Auto-Swap Bounding Box Overlay -->
+    <div id="bboxOverlay" class="bbox-overlay">
+      <span id="bboxTag" class="bbox-tag"></span>
+    </div>
+
+    <!-- Shutter Flash -->
+    <div id="shutterFlash" class="shutter-flash"></div>
+
+    <!-- Minimal Disconnected Empty State -->
+    <div id="emptyHint" class="empty-state">
+      <div class="empty-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"></path>
+          <circle cx="12" cy="13" r="3"></circle>
+        </svg>
+      </div>
+      <div id="emptyTitle" class="empty-title">相机待机中（未占用）</div>
+      <div id="emptySub" class="empty-sub">MV Viewer 可直接使用；连接前请先在 MV Viewer 断开</div>
+      <button class="btn btn-primary" style="margin-top:4px;height:32px;padding:0 16px;" onclick="connectCam()">连接相机</button>
+    </div>
+
+    <!-- Top Floating Error & Toast Stack -->
+    <div class="top-stack">
+      <div id="errBox" class="err-pill" role="alert">
+        <span class="err-dot"></span>
+        <span id="errText" class="err-text"></span>
+        <button class="err-close" onclick="dismissErr()" title="关闭提示" aria-label="关闭">&times;</button>
+      </div>
+      <div id="toast" class="toast" role="status">
+        <span class="toast-dot"></span>
+        <span id="toastText"></span>
+      </div>
+    </div>
+
+    <!-- Minimal Floating Auto-Swap Status Chip -->
+    <div id="swapFloatChip" class="swap-float-chip">
+      <span id="swapChipDot" class="swap-chip-dot"></span>
+      <span id="swapChipText">自动拍就绪</span>
+      <span id="swapStaleLink" class="swap-stale-link" style="display:none;" onclick="openDrawer()">重校背景</span>
+    </div>
+
+    <!-- Unobtrusive Bottom-Left Recent Captures Stack Badge (44x34px) -->
+    <button id="recentBadge" class="recent-badge" onclick="toggleFilmstrip()" title="查看最近抓拍">
+      <img id="recentBadgeImg" alt="最新抓拍">
+      <span id="capCount" class="recent-count">0</span>
+    </button>
+
+    <!-- Floating Horizontal Filmstrip Popover -->
+    <div id="filmstripPopover" class="filmstrip-popover">
+      <div class="filmstrip-head">
+        <span>最近抓拍 · 共 <b id="filmCount">0</b> 帧</span>
+        <button class="icon-btn" style="width:22px;height:22px;" onclick="closeFilmstrip()" title="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div id="thumbs" class="filmstrip-track"></div>
+    </div>
+
+    <!-- Floating Exposure & Gain Popover -->
+    <div id="expPopover" class="exp-popover" role="dialog" aria-label="曝光与增益">
+      <div class="param-block">
+        <div class="param-head">
+          <div class="param-title">
+            <span class="param-name">曝光时间</span>
+            <span id="expLabel" class="param-range">16 – 1,000,000 µs</span>
           </div>
-          <span id="ibarMeta" style="font-size:11px;color:var(--muted);font-family:Consolas,monospace;"></span>
+          <label class="num-wrap">
+            <input id="expNum" type="number" min="16" max="1000000" step="100" value="10000">
+            <span class="num-unit">µs</span>
+          </label>
         </div>
-
-        <div id="ibarPrompt" class="ibar-prompt"></div>
-
-        <div id="ibarPendingControls" class="ibar-controls">
-          <div class="mode-group">
-            <button id="modeSingle" class="mode-btn selected" onclick="selectInteractiveMode('single')">单张拍摄（1 张）</button>
-            <button id="modeInterval" class="mode-btn" onclick="selectInteractiveMode('interval')">固定间隔连拍</button>
-            <button id="modeLatest" class="mode-btn" onclick="selectInteractiveMode('latest')">直接用最新帧</button>
-
-            <div id="burstOpts" class="burst-opts">
-              <span>张数</span>
-              <input id="ibarCount" type="number" min="2" max="6" step="1" value="3">
-              <span>间隔(秒)</span>
-              <input id="ibarInterval" type="number" min="0.5" max="15" step="0.5" value="2.0">
-            </div>
-          </div>
-        </div>
-
-        <div id="ibarPendingBottom" class="ibar-bottom">
-          <input id="ibarNote" class="note-input" type="text" placeholder="可选备注（会连同照片一起发给 AI，例如：已调暗场条形光 / 工件背面）">
-          <button class="ok" onclick="confirmInteractive()">确认拍摄并回传 AI</button>
-          <button class="danger" onclick="cancelInteractive()">取消本次拍摄</button>
-        </div>
-
-        <div id="ibarProgress" class="progress-wrap">
-          <span id="ibarProgressText" style="font-size:12px;color:#fcd34d;white-space:nowrap;">正在拍摄...</span>
-          <div class="progress-track"><div id="ibarProgressFill" class="progress-fill"></div></div>
-          <button class="danger mini" onclick="cancelInteractive()">中止</button>
+        <input id="expSlider" class="precision-slider" type="range" min="100" max="100000" step="100" value="10000">
+        <div class="preset-grid" id="expPresets">
+          <button class="preset-btn" data-us="2000" onclick="setExpPreset(2000)">2ms</button>
+          <button class="preset-btn" data-us="5000" onclick="setExpPreset(5000)">5ms</button>
+          <button class="preset-btn" data-us="10000" onclick="setExpPreset(10000)">10ms</button>
+          <button class="preset-btn" data-us="20000" onclick="setExpPreset(20000)">20ms</button>
+          <button class="preset-btn" data-us="50000" onclick="setExpPreset(50000)">50ms</button>
+          <button class="preset-btn" data-us="100000" onclick="setExpPreset(100000)">100ms</button>
         </div>
       </div>
 
-      <div class="viewport">
-        <div class="hud">
-          <span>预览: <b id="hudFps">0.0</b> FPS</span>
-          <span>曝光: <b id="hudExp">10000</b> us</span>
-          <span>增益: <b id="hudGain">1.0</b></span>
-          <span>抓拍: <b id="hudAuto">暂停</b></span>
+      <div class="hairline-sep"></div>
+
+      <div class="param-block">
+        <div class="param-head">
+          <div class="param-title">
+            <span class="param-name">增益 Gain</span>
+            <span id="gainLabel" class="param-range">1.0 – 32.0</span>
+          </div>
+          <label class="num-wrap">
+            <input id="gainNum" type="number" min="1.0" max="32.0" step="0.1" value="1.0">
+            <span class="num-unit">×</span>
+          </label>
         </div>
-        <div class="viewport-stage">
-          <img id="liveImg" alt="相机实时画面">
-          <div id="bboxOverlay" class="bbox-overlay"><span id="bboxTag" class="bbox-tag"></span></div>
+        <input id="gainSlider" class="precision-slider" type="range" min="1.0" max="32.0" step="0.1" value="1.0">
+      </div>
+    </div>
+
+    <!-- Floating Bottom Dock — STRICTLY 4 HIGH-FREQUENCY BUTTONS -->
+    <nav id="bottomDock" class="dock" aria-label="相机快捷操作">
+      <button id="btnSnap" class="dock-btn shutter" onclick="snapNow()" title="立即拍摄一帧 (Space)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"></path>
+          <circle cx="12" cy="13" r="3"></circle>
+        </svg>
+        <span>拍摄</span>
+      </button>
+
+      <button id="btnAutoSwapDock" class="dock-btn" onclick="toggleAutoSwap()" title="换件静止自动截屏">
+        <span class="dock-indicator"></span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 7V5a2 2 0 0 1 2-2h2"></path>
+          <path d="M17 3h2a2 2 0 0 1 2 2v2"></path>
+          <path d="M21 17v2a2 2 0 0 1-2 2h-2"></path>
+          <path d="M7 21H5a2 2 0 0 1-2-2v-2"></path>
+          <circle cx="12" cy="12" r="2.5"></circle>
+        </svg>
+        <span>自动拍</span>
+        <span id="dockSwapProgress" class="dock-progress"></span>
+      </button>
+
+      <button id="btnExpDock" class="dock-btn" onclick="toggleExpPopover(this)" title="曝光与增益调节">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2"></path>
+          <path d="M12 20v2"></path>
+          <path d="m4.93 4.93 1.41 1.41"></path>
+          <path d="m17.66 17.66 1.41 1.41"></path>
+          <path d="M2 12h2"></path>
+          <path d="M20 12h2"></path>
+          <path d="m6.34 17.66-1.41 1.41"></path>
+          <path d="m19.07 4.93-1.41 1.41"></path>
+        </svg>
+        <span>曝光</span>
+      </button>
+
+      <button id="btnSettingsDock" class="dock-btn" onclick="toggleDrawer()" title="相机设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
+          <circle cx="12" cy="12" r="3"></circle>
+        </svg>
+        <span class="label-settings">设置</span>
+      </button>
+    </nav>
+
+    <!-- AI Interactive Capture Confirmation Floating Bar (replaces dock cleanly without blocking center) -->
+    <section id="interactiveBar" class="interactive-bar" aria-live="polite">
+      <div class="ibar-head">
+        <div class="ibar-head-left">
+          <span id="ibarPill" class="ibar-pill"><i class="ibar-pill-dot"></i><span id="ibarPillText">AI 请求</span></span>
+          <div id="ibarPrompt" class="ibar-prompt">请调整画面后确认拍摄</div>
         </div>
-        <div id="emptyHint" class="empty">
-          尚未显示画面<br>
-          请在右侧选择相机源并点击「连接相机」（连华睿真机前请先关闭 MV Viewer）
+        <div class="ibar-tools">
+          <button id="ibarExpBtn" class="icon-btn" onclick="toggleExpPopover(this)" title="调节曝光与增益">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2"></path>
+              <path d="M12 20v2"></path>
+              <path d="M2 12h2"></path>
+              <path d="M20 12h2"></path>
+            </svg>
+          </button>
+          <button class="icon-btn" onclick="toggleDrawer()" title="更多相机设置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </button>
         </div>
-        <div id="toast" class="toast"></div>
       </div>
 
-      <div class="strip">
-        <div class="strip-head">
-          <span>抓拍队列（点击缩略图可放大查看，ViMo X 直接读取这里的图像）</span>
-          <span>累计抓拍：<b id="capCount" style="color:var(--text)">0</b> 帧</span>
+      <div id="ibarPendingControls" class="ibar-row">
+        <div class="segmented" role="tablist">
+          <button id="modeSingle" class="seg-btn selected" onclick="selectInteractiveMode('single')">单拍</button>
+          <button id="modeInterval" class="seg-btn" onclick="selectInteractiveMode('interval')">连拍</button>
+          <button id="modeLatest" class="seg-btn" onclick="selectInteractiveMode('latest')">最新帧</button>
         </div>
-        <div id="thumbs" class="thumbs"></div>
+
+        <div id="burstOpts" class="burst-opts">
+          <input id="ibarCount" class="field-num" type="number" min="2" max="6" step="1" value="3" title="连拍张数 (2-6)">
+          <span>张</span>
+          <input id="ibarInterval" class="field-num" type="number" min="0.5" max="15" step="0.5" value="2.0" title="连拍间隔秒数 (0.5-15)">
+          <span>s</span>
+        </div>
+      </div>
+
+      <div id="ibarPendingBottom" class="ibar-actions">
+        <input id="ibarNote" class="note-input" type="text" placeholder="可选备注（随图发给 AI）">
+        <button class="btn btn-ghost" onclick="cancelInteractive()">取消<span class="kbd-hint">Esc</span></button>
+        <button class="btn btn-primary" onclick="confirmInteractive()">确认回传<span class="kbd-hint">↵</span></button>
+      </div>
+
+      <div id="ibarProgress" class="ibar-progress">
+        <span id="ibarProgressText" class="ibar-progress-text">已拍 0 / 1 帧</span>
+        <div class="progress-track"><div id="ibarProgressFill" class="progress-fill"></div></div>
+        <button class="btn btn-danger-ghost btn-sm" onclick="cancelInteractive()">中止</button>
       </div>
     </section>
+  </main>
 
-    <aside>
-      <div id="errBox" class="err-box"></div>
+  <!-- Slide-Over Frosted Settings Drawer -->
+  <div id="drawerScrim" class="drawer-scrim" onclick="closeDrawer()"></div>
+  <aside id="settingsDrawer" class="drawer" role="dialog" aria-label="相机设置">
+    <div class="drawer-header">
+      <span class="drawer-title">设置</span>
+      <button class="icon-btn" onclick="closeDrawer()" title="关闭 (Esc)" aria-label="关闭设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
 
-      <div class="card">
-        <h3><span>1. 相机连接</span><button class="mini" onclick="refreshDevices()">刷新设备</button></h3>
-        <div class="field">
-          <div class="field-top"><span>相机来源</span></div>
-          <select id="backendSelect" onchange="onBackendChange()">
-            <option value="huaray">华睿工业相机 (Huaray IMV)</option>
-            <option value="webcam">普通 USB 摄像头 (需 opencv-python)</option>
-            <option value="sim">仿真测试模式 (无硬件演示)</option>
-          </select>
+    <div class="drawer-body">
+      <!-- 设备与来源 -->
+      <section class="drawer-section">
+        <div class="section-head">
+          <span class="section-label">设备与来源</span>
+          <button class="btn btn-ghost btn-sm" onclick="refreshDevices()" title="重新扫描可用设备">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+              <path d="M3 3v5h5"></path>
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+              <path d="M16 16h5v5"></path>
+            </svg>
+            刷新
+          </button>
         </div>
-        <select id="devSelect"><option value="">自动选择第一台设备</option></select>
+
+        <select id="backendSelect" class="field-select" onchange="onBackendChange()" aria-label="相机来源">
+          <option value="huaray">华睿工业相机 (Huaray IMV)</option>
+          <option value="webcam">USB 摄像头 (OpenCV)</option>
+          <option value="sim">仿真测试模式</option>
+        </select>
+
+        <select id="devSelect" class="field-select" aria-label="选择设备">
+          <option value="">自动选择第一台设备</option>
+        </select>
+
         <div class="row">
-          <button class="primary" style="flex:1" onclick="connectCam()">连接相机</button>
-          <button style="flex:1" onclick="disconnectCam()">断开</button>
+          <button id="btnConnect" class="btn btn-primary" style="flex:1;" onclick="connectCam()">连接相机</button>
+          <button id="btnDisconnect" class="btn btn-ghost" style="flex:1;" onclick="disconnectCam()" title="立即释放相机句柄给 MV Viewer 使用">断开释放</button>
         </div>
-        <div class="kv" id="devMeta">型号：<b>-</b><br>序列号：<b>-</b> ｜ 接口：<b>-</b></div>
-      </div>
 
-      <div class="card">
-        <h3><span>2. 固定间隔连续抓拍</span><span id="autoTag" style="font-size:11px;color:var(--muted)">已停止</span></h3>
-        <div class="field">
-          <div class="field-top">
-            <span>抓拍间隔（秒）</span>
-            <input id="intervalNum" type="number" min="0.5" max="60" step="0.5" value="2.0">
+        <div class="switch-row" onclick="toggleIdleRelease()" title="关闭预览窗口后自动释放相机，避免占用 MV Viewer">
+          <span class="switch-text">关闭窗口自动释放给 MVV</span>
+          <button id="btnIdleRelease" type="button" class="switch on" role="switch" aria-checked="true" aria-label="关闭窗口自动释放"></button>
+        </div>
+
+        <div class="spec-list">
+          <div class="spec-row"><span class="spec-key">型号</span><span id="metaModel" class="spec-val">-</span></div>
+          <div class="spec-row"><span class="spec-key">序列号</span><span id="metaSerial" class="spec-val">-</span></div>
+          <div class="spec-row"><span class="spec-key">接口</span><span id="metaInterface" class="spec-val">-</span></div>
+        </div>
+      </section>
+
+      <!-- 色彩与画质 -->
+      <section class="drawer-section">
+        <div class="section-head">
+          <span class="section-label">色彩与画质</span>
+          <span id="wbTag" class="section-meta live">纯硬件连续</span>
+        </div>
+
+        <div class="switch-row" onclick="toggleWb()">
+          <span class="switch-text">纯硬件连续白平衡</span>
+          <button id="btnWbToggle" type="button" class="switch on" role="switch" aria-checked="true" aria-label="连续白平衡"></button>
+        </div>
+
+        <div class="switch-row" onclick="toggleDehaze()">
+          <span class="switch-text">去灰通透</span>
+          <button id="btnDehaze" type="button" class="switch on" role="switch" aria-checked="true" aria-label="去灰通透"></button>
+        </div>
+
+        <button class="btn btn-ghost" style="width:100%;" onclick="calibrateWbOnce()">单次白平衡校准</button>
+      </section>
+
+      <!-- 自动截屏规则 -->
+      <section class="drawer-section">
+        <div class="section-head">
+          <span class="section-label">自动截屏规则</span>
+          <div class="row" style="gap:8px;">
+            <span id="swapTag" class="section-meta">已停止</span>
+            <button id="btnSwapSwitch" type="button" class="switch" role="switch" aria-checked="false" aria-label="开启自动拍" onclick="toggleAutoSwap()"></button>
           </div>
-          <input id="intervalSlider" type="range" min="0.5" max="30" step="0.5" value="2.0">
         </div>
-        <div class="row">
-          <button id="btnAuto" class="ok" style="flex:1" onclick="toggleAuto()">开始连续抓拍</button>
-          <button style="flex:1" onclick="snapNow()">立即拍 1 张</button>
-        </div>
-      </div>
 
-      <div class="card">
-        <h3><span>3. 换件自动截屏</span><span id="swapTag" style="font-size:11px;color:var(--muted)">已停止</span></h3>
-        <div class="swap-status" id="swapStatus">未开启：开启后每次画面变动并静止满设定秒数自动截屏，不挑零件大小与颜色。</div>
-        <div id="swapDiag" style="font-size:11px;color:var(--muted);font-family:Consolas,monospace;line-height:1.4;">模式：变动静止即拍 ｜ 背景：未校准</div>
-        <div class="swap-bar-track"><div id="swapBarFill" class="swap-bar-fill"></div></div>
-        <div class="row" style="justify-content:space-between;">
-          <span style="color:var(--muted);font-size:12px;">触发模式</span>
-          <select id="swapModeSelect" onchange="updateSwapOptions()" style="width:170px;">
-            <option value="motion">变动静止即拍（推荐）</option>
-            <option value="strict">严格完整入镜框选</option>
+        <div class="field-col">
+          <span class="field-caption">触发模式</span>
+          <select id="swapModeSelect" class="field-select" onchange="updateSwapOptions()">
+            <option value="motion">变动静止即拍</option>
+            <option value="strict">严格完整入镜</option>
           </select>
         </div>
-        <div class="row" style="justify-content:space-between;">
-          <span style="color:var(--muted);font-size:12px;">静止等待（秒）</span>
-          <input id="swapHoldNum" type="number" min="0.3" max="10" step="0.1" value="1.0" style="width:74px;">
+
+        <div class="grid-2">
+          <div class="field-col">
+            <span class="field-caption">静止秒数 (s)</span>
+            <input id="swapHoldNum" class="field-num" type="number" min="0.3" max="10" step="0.1" value="1.0">
+          </div>
+          <div class="field-col">
+            <span class="field-caption">检测阈值 (10–140)</span>
+            <input id="swapFgNum" class="field-num" type="number" min="10" max="140" step="2" value="24">
+          </div>
         </div>
-        <div class="row" style="justify-content:space-between;">
-          <span style="color:var(--muted);font-size:12px;">检测阈值（10–140）</span>
-          <input id="swapFgNum" type="number" min="10" max="140" step="2" value="24" style="width:74px;">
-        </div>
-        <label id="swapSkipEmptyRow" class="row" style="font-size:12px;color:#cbd5e1;cursor:pointer;gap:6px;">
+
+        <label id="swapSkipEmptyRow" class="check-row">
           <input id="swapSkipEmpty" type="checkbox" checked onchange="updateSwapOptions()">
-          <span>已设空背景时自动跳过空台面</span>
+          <span>空背景跳过（已设空背景时）</span>
         </label>
-        <label id="swapCompleteRow" class="row" style="font-size:12px;color:#cbd5e1;cursor:pointer;gap:6px;display:none;">
+
+        <label id="swapCompleteRow" class="check-row" style="display:none;">
           <input id="swapRequireComplete" type="checkbox" checked onchange="updateSwapOptions()">
           <span>防切边（要求完整入镜才触发）</span>
         </label>
+
         <div class="row">
-          <button id="btnSwap" class="ok" style="flex:1" onclick="toggleAutoSwap()">开启换件自动拍</button>
-          <button class="mini" onclick="swapReset()" title="重新等待下一次换件">重置</button>
+          <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="swapCalibrateBg()">设为当前空背景</button>
+          <button id="btnClearBg" class="btn btn-ghost btn-sm" style="flex:1;" onclick="swapClearBg()" disabled>清除背景基准</button>
+          <button class="btn btn-ghost btn-sm" onclick="swapReset()" title="重置等待状态">重置</button>
         </div>
-        <div class="row">
-          <button class="mini" style="flex:1" onclick="swapCalibrateBg()">设为当前空背景</button>
-          <button class="mini" style="flex:1" onclick="swapClearBg()" id="btnClearBg" disabled>清除背景基准</button>
+
+        <div id="swapDiag" class="diag-line">背景:未校准 · 占比:0.00% · 状态:未开启</div>
+      </section>
+
+      <!-- 定时连续抓拍 -->
+      <section class="drawer-section">
+        <div class="section-head">
+          <span class="section-label">定时连续抓拍</span>
+          <span id="autoTag" class="section-meta">已停止</span>
         </div>
+
+        <div class="row-between">
+          <div class="row" style="gap:6px;">
+            <span class="field-caption">间隔</span>
+            <input id="intervalNum" class="field-num" style="width:68px;" type="number" min="0.5" max="60" step="0.5" value="2.0">
+            <span class="field-caption">秒</span>
+          </div>
+          <button id="btnAuto" type="button" class="switch" role="switch" aria-checked="false" aria-label="定时连续抓拍" onclick="toggleAuto()"></button>
+        </div>
+      </section>
+
+      <!-- MCP 接口 -->
+      <section class="drawer-section">
+        <div class="section-head">
+          <span class="section-label">MCP 接口</span>
+        </div>
+        <div class="mcp-box">
+          <code id="mcpUrl">http://127.0.0.1:8765/mcp</code>
+          <button id="btnCopyMcp" class="btn btn-ghost btn-sm" onclick="copyMcp()">复制</button>
+        </div>
+      </section>
+    </div>
+  </aside>
+
+  <!-- Full-Screen Lightbox Viewer -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-label="大图查看">
+    <div class="lightbox-bar">
+      <div id="lightboxMeta" class="lightbox-meta">-</div>
+      <div class="lightbox-actions">
+        <button id="lbPrev" class="icon-btn" onclick="stepLightbox(-1)" title="上一帧 (←)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m15 18-6-6 6-6"></path>
+          </svg>
+        </button>
+        <button id="lbNext" class="icon-btn" onclick="stepLightbox(1)" title="下一帧 (→)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m9 18 6-6-6-6"></path>
+          </svg>
+        </button>
+        <button class="icon-btn" onclick="closeLightbox()" title="关闭 (Esc)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
-
-      <div class="card">
-        <h3><span>4. 曝光与增益调节</span><span style="font-size:11px;color:var(--muted)">实时生效</span></h3>
-        <div class="field">
-          <div class="field-top">
-            <span id="expLabel">曝光时间（16 – 1,000,000 us）</span>
-            <input id="expNum" type="number" min="16" max="1000000" step="100" value="10000">
-          </div>
-          <input id="expSlider" type="range" min="100" max="100000" step="100" value="10000">
-          <div class="presets">
-            <button class="mini" onclick="setExpPreset(2000)">2ms</button>
-            <button class="mini" onclick="setExpPreset(5000)">5ms</button>
-            <button class="mini" onclick="setExpPreset(10000)">10ms</button>
-            <button class="mini" onclick="setExpPreset(20000)">20ms</button>
-            <button class="mini" onclick="setExpPreset(50000)">50ms</button>
-            <button class="mini" onclick="setExpPreset(100000)">100ms</button>
-          </div>
-        </div>
-
-        <div class="field" style="margin-top:4px;">
-          <div class="field-top">
-            <span id="gainLabel">增益 Gain（1.0 – 32.0）</span>
-            <input id="gainNum" type="number" min="1.0" max="32.0" step="0.1" value="1.0">
-          </div>
-          <input id="gainSlider" type="range" min="1.0" max="32.0" step="0.1" value="1.0">
-        </div>
-
-        <div class="field" style="margin-top:6px;padding-top:8px;border-top:1px solid var(--border);">
-          <div class="field-top">
-            <span>白平衡与通透度（对齐 MV Viewer）</span>
-            <span id="wbTag" style="font-size:11px;color:#86efac;">硬件连续白平衡</span>
-          </div>
-          <div class="row">
-            <button id="btnWbToggle" class="ok mini" style="flex:1" onclick="toggleWb()">连续白平衡：开</button>
-            <button class="mini" style="flex:1" onclick="calibrateWbOnce()" title="调用相机单次白平衡（同 MV Viewer Once）">单次白平衡</button>
-          </div>
-          <div class="row">
-            <button id="btnDehaze" class="ok mini" style="flex:1" onclick="toggleDehaze()">去灰通透：开</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h3><span>5. ViMo X 接入提示</span></h3>
-        <div class="kv">
-          1. 打开 ViMo X → <b>设置 → MCP → 添加服务器</b><br>
-          2. 名称填 <b>huaray-camera</b>，URL 粘贴顶部地址，<b>Token 留空</b><br>
-          3. 在对话输入 <b>/huaray-snap</b>，窗口顶部会自动弹出确认栏，边看画面边决定要不要拍、怎么拍
-        </div>
-      </div>
-    </aside>
-  </div>
-
-  <div id="modal" class="modal" onclick="this.style.display='none'">
-    <img id="modalImg" alt="抓拍大图">
+    </div>
+    <div class="lightbox-stage" onclick="if (event.target === this) closeLightbox()">
+      <img id="lightboxImg" alt="抓拍原图">
+    </div>
   </div>
 
   <script>
-    const BASE_TITLE = '华睿工业相机实时预览与交互拍图 · ViMo X MCP';
+    const BASE_TITLE = '华睿相机工作台 · ViMo X';
     const mcpUrlEl = document.getElementById('mcpUrl');
     mcpUrlEl.textContent = `${location.origin}/mcp`;
 
+    /* ==================== Application State ==================== */
+    let isConnected = false;
     let autoRunning = false;
     let swapRunning = false;
     let wbEnabled = true;
     let dehazeEnabled = true;
     let streamAttached = false;
-    let paramTimer = null;
-    let lastHistoryCount = -1;
+    let streamRetryTimer = null;
     let backendInitialized = false;
+
+    let paramTimer = null;
+    let lastParamEditTs = 0;
+    let lastHistoryCount = -1;
+    let historyItems = [];
+    let lightboxIdx = -1;
+
     let activeReqId = null;
+    let activeReqStatus = null;
     let interactiveMode = 'single';
     let lastNotifiedReqId = null;
-    let toastTimer = null;
 
-    function showErr(msg) {
+    let lastAutoSwapState = null;
+    let toastTimer = null;
+    let dismissedServerError = '';
+    let currentErrText = '';
+
+    /* Viewport Zoom & Pan State */
+    let zoom = 1.0;
+    let panX = 0;
+    let panY = 0;
+    let isPanning = false;
+    let panStartX = 0;
+    let panStartY = 0;
+    let panOriginX = 0;
+    let panOriginY = 0;
+    let reticleVisible = false;
+
+    /* Popover / Drawer State */
+    let expPopoverOpen = false;
+    let expAnchorEl = null;
+    let drawerOpen = false;
+    let filmstripOpen = false;
+
+    const viewportEl = document.getElementById('viewport');
+    const canvasTransformEl = document.getElementById('canvasTransform');
+    const liveImgEl = document.getElementById('liveImg');
+    const bboxOverlayEl = document.getElementById('bboxOverlay');
+    const bboxTagEl = document.getElementById('bboxTag');
+    const expPopoverEl = document.getElementById('expPopover');
+    const filmstripEl = document.getElementById('filmstripPopover');
+    const drawerEl = document.getElementById('settingsDrawer');
+    const scrimEl = document.getElementById('drawerScrim');
+    const lightboxEl = document.getElementById('lightbox');
+
+    /* ==================== Utilities ==================== */
+    function formatExpCompact(us) {
+      const n = Number(us) || 0;
+      if (n < 1000) return `${Math.round(n)}µs`;
+      const ms = n / 1000;
+      return ms >= 10 ? `${Math.round(ms)}ms` : `${ms.toFixed(1)}ms`;
+    }
+
+    function updateSliderFill(el) {
+      const min = parseFloat(el.min) || 0;
+      const max = parseFloat(el.max) || 100;
+      const val = parseFloat(el.value) || min;
+      const pct = max > min ? Math.min(100, Math.max(0, ((val - min) / (max - min)) * 100)) : 0;
+      el.style.setProperty('--pct', `${pct.toFixed(2)}%`);
+    }
+
+    function showErr(msg, isServerPoll = false) {
       const box = document.getElementById('errBox');
-      if (msg) { box.textContent = msg; box.style.display = 'block'; }
-      else { box.style.display = 'none'; }
+      const text = document.getElementById('errText');
+      if (!msg) {
+        if (!isServerPoll) {
+          currentErrText = '';
+          box.classList.remove('show');
+        }
+        return;
+      }
+      if (isServerPoll && msg === dismissedServerError) return;
+      currentErrText = msg;
+      text.textContent = msg;
+      box.classList.add('show');
+    }
+
+    function dismissErr() {
+      if (currentErrText) dismissedServerError = currentErrText;
+      currentErrText = '';
+      document.getElementById('errBox').classList.remove('show');
     }
 
     function showToast(msg) {
       const el = document.getElementById('toast');
-      el.textContent = msg;
-      el.style.display = 'block';
+      document.getElementById('toastText').textContent = msg;
+      el.classList.add('show');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3200);
+      toastTimer = setTimeout(() => { el.classList.remove('show'); }, 2600);
+    }
+
+    function triggerShutterFlash() {
+      const el = document.getElementById('shutterFlash');
+      el.classList.remove('flash');
+      void el.offsetWidth;
+      el.classList.add('flash');
     }
 
     function playNotifyBeep() {
@@ -695,7 +2158,7 @@
           const gain = ctx.createGain();
           osc.type = 'sine';
           osc.frequency.value = freq;
-          gain.gain.setValueAtTime(0.06, now + i * 0.11);
+          gain.gain.setValueAtTime(0.05, now + i * 0.11);
           gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.11 + 0.10);
           osc.connect(gain);
           gain.connect(ctx.destination);
@@ -717,10 +2180,270 @@
     }
 
     function copyMcp() {
-      navigator.clipboard?.writeText(mcpUrlEl.textContent);
-      showToast('已复制 MCP 地址：' + mcpUrlEl.textContent);
+      const url = mcpUrlEl.textContent;
+      const done = () => {
+        const btn = document.getElementById('btnCopyMcp');
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = '复制'; }, 1500);
+        showToast('已复制 MCP 地址');
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(done).catch(() => {
+          fallbackCopy(url);
+          done();
+        });
+      } else {
+        fallbackCopy(url);
+        done();
+      }
     }
 
+    function fallbackCopy(text) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {}
+    }
+
+    /* ==================== Viewport Zoom, Pan & Reticle ==================== */
+    function clampPan() {
+      if (zoom <= 1.0) {
+        panX = 0;
+        panY = 0;
+        return;
+      }
+      const maxX = (viewportEl.clientWidth * (zoom - 1)) * 0.55 + 80;
+      const maxY = (viewportEl.clientHeight * (zoom - 1)) * 0.55 + 80;
+      panX = Math.max(-maxX, Math.min(maxX, panX));
+      panY = Math.max(-maxY, Math.min(maxY, panY));
+    }
+
+    function applyTransform() {
+      clampPan();
+      canvasTransformEl.style.transform = `translate(${panX.toFixed(1)}px, ${panY.toFixed(1)}px) scale(${zoom.toFixed(4)})`;
+      viewportEl.classList.toggle('can-pan', isConnected && zoom > 1.0);
+      const isZoomed = Math.abs(zoom - 1.0) > 0.005 || Math.abs(panX) > 1 || Math.abs(panY) > 1;
+      const pill = document.getElementById('zoomResetBtn');
+      pill.textContent = `${Math.round(zoom * 100)}%`;
+      pill.classList.toggle('show', isZoomed);
+      updateBboxGeometry();
+    }
+
+    function resetZoom() {
+      zoom = 1.0;
+      panX = 0;
+      panY = 0;
+      applyTransform();
+    }
+
+    function toggleReticle() {
+      reticleVisible = !reticleVisible;
+      document.getElementById('reticleOverlay').classList.toggle('show', reticleVisible);
+      document.getElementById('reticleBtn').classList.toggle('active', reticleVisible);
+    }
+
+    viewportEl.addEventListener('wheel', e => {
+      if (!isConnected) return;
+      if (e.target.closest('.dock, .interactive-bar, .exp-popover, .filmstrip-popover, .recent-badge, .swap-float-chip, .top-stack')) {
+        return;
+      }
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      let nextZoom = Math.min(4.0, Math.max(0.5, zoom * factor));
+      if (Math.abs(nextZoom - 1.0) < 0.045) nextZoom = 1.0;
+
+      const rect = viewportEl.getBoundingClientRect();
+      const cx = e.clientX - (rect.left + rect.width / 2);
+      const cy = e.clientY - (rect.top + rect.height / 2);
+      const ratio = nextZoom / zoom;
+      panX = cx - (cx - panX) * ratio;
+      panY = cy - (cy - panY) * ratio;
+      zoom = nextZoom;
+      applyTransform();
+    }, { passive: false });
+
+    viewportEl.addEventListener('mousedown', e => {
+      if (e.button !== 0 || !isConnected || zoom <= 1.0) return;
+      if (e.target.closest('.dock, .interactive-bar, .exp-popover, .filmstrip-popover, .recent-badge, .swap-float-chip, .top-stack, .empty-state')) {
+        return;
+      }
+      isPanning = true;
+      panStartX = e.clientX;
+      panStartY = e.clientY;
+      panOriginX = panX;
+      panOriginY = panY;
+      viewportEl.classList.add('panning');
+    });
+
+    window.addEventListener('mousemove', e => {
+      if (!isPanning) return;
+      panX = panOriginX + (e.clientX - panStartX);
+      panY = panOriginY + (e.clientY - panStartY);
+      applyTransform();
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (!isPanning) return;
+      isPanning = false;
+      viewportEl.classList.remove('panning');
+    });
+
+    viewportEl.addEventListener('dblclick', e => {
+      if (!isConnected) return;
+      if (e.target.closest('.dock, .interactive-bar, .exp-popover, .filmstrip-popover, .recent-badge, .swap-float-chip, .top-stack, .empty-state')) {
+        return;
+      }
+      resetZoom();
+    });
+
+    liveImgEl.addEventListener('load', () => {
+      updateBboxGeometry();
+    });
+
+    liveImgEl.addEventListener('error', () => {
+      if (!isConnected || !streamAttached) return;
+      clearTimeout(streamRetryTimer);
+      streamRetryTimer = setTimeout(() => {
+        if (isConnected && streamAttached) {
+          liveImgEl.src = '/api/stream?t=' + Date.now();
+        }
+      }, 1200);
+    });
+
+    window.addEventListener('resize', () => {
+      applyTransform();
+      if (expPopoverOpen) positionExpPopover();
+    });
+
+    /* ==================== Popovers, Drawer & Lightbox ==================== */
+    function positionExpPopover() {
+      const vpRect = viewportEl.getBoundingClientRect();
+      const popW = expPopoverEl.offsetWidth || Math.min(312, vpRect.width - 24);
+      const ibar = document.getElementById('interactiveBar');
+      let bottomOffset = 62;
+      if (activeReqId && ibar.classList.contains('active')) {
+        bottomOffset = ibar.offsetHeight + 24;
+      }
+      expPopoverEl.style.bottom = `${bottomOffset}px`;
+
+      if (expAnchorEl && expAnchorEl.offsetParent !== null) {
+        const aRect = expAnchorEl.getBoundingClientRect();
+        const centerX = (aRect.left - vpRect.left) + aRect.width / 2;
+        const left = Math.max(12, Math.min(vpRect.width - popW - 12, centerX - popW / 2));
+        expPopoverEl.style.left = `${left.toFixed(0)}px`;
+        expPopoverEl.style.transform = 'none';
+      } else {
+        expPopoverEl.style.left = '50%';
+        expPopoverEl.style.transform = 'translateX(-50%)';
+      }
+    }
+
+    function toggleExpPopover(anchor) {
+      if (expPopoverOpen) {
+        closeExpPopover();
+        return;
+      }
+      closeFilmstrip();
+      expAnchorEl = anchor || document.getElementById('btnExpDock');
+      expPopoverOpen = true;
+      expPopoverEl.classList.add('show');
+      document.getElementById('btnExpDock').classList.add('active');
+      document.getElementById('ibarExpBtn').classList.add('active');
+      positionExpPopover();
+    }
+
+    function closeExpPopover() {
+      if (!expPopoverOpen) return;
+      expPopoverOpen = false;
+      expPopoverEl.classList.remove('show');
+      document.getElementById('btnExpDock').classList.remove('active');
+      document.getElementById('ibarExpBtn').classList.remove('active');
+    }
+
+    function openDrawer() {
+      closeExpPopover();
+      closeFilmstrip();
+      drawerOpen = true;
+      drawerEl.classList.add('open');
+      scrimEl.classList.add('show');
+      document.getElementById('btnSettingsDock').classList.add('active');
+    }
+
+    function closeDrawer() {
+      if (!drawerOpen) return;
+      drawerOpen = false;
+      drawerEl.classList.remove('open');
+      scrimEl.classList.remove('show');
+      document.getElementById('btnSettingsDock').classList.remove('active');
+    }
+
+    function toggleDrawer() {
+      if (drawerOpen) closeDrawer();
+      else openDrawer();
+    }
+
+    function toggleFilmstrip() {
+      if (filmstripOpen) {
+        closeFilmstrip();
+        return;
+      }
+      closeExpPopover();
+      filmstripOpen = true;
+      filmstripEl.classList.add('show');
+    }
+
+    function closeFilmstrip() {
+      if (!filmstripOpen) return;
+      filmstripOpen = false;
+      filmstripEl.classList.remove('show');
+    }
+
+    function openLightbox(idx) {
+      if (!historyItems.length) return;
+      lightboxIdx = Math.max(0, Math.min(historyItems.length - 1, idx));
+      const item = historyItems[lightboxIdx];
+      document.getElementById('lightboxImg').src = item.image_url;
+      document.getElementById('lightboxMeta').textContent =
+        `#${item.frame_id} · ${item.timestamp} · ${item.width}×${item.height} · ${formatExpCompact(item.exposure_us)} · G${Number(item.gain).toFixed(1)} · ${item.trigger_reason}`;
+      document.getElementById('lbPrev').disabled = lightboxIdx <= 0;
+      document.getElementById('lbNext').disabled = lightboxIdx >= historyItems.length - 1;
+      lightboxEl.classList.add('show');
+    }
+
+    function stepLightbox(delta) {
+      if (lightboxIdx < 0) return;
+      const next = lightboxIdx + delta;
+      if (next >= 0 && next < historyItems.length) {
+        openLightbox(next);
+      }
+    }
+
+    function closeLightbox() {
+      lightboxEl.classList.remove('show');
+      lightboxIdx = -1;
+    }
+
+    /* Outside click dismissal for popovers */
+    document.addEventListener('mousedown', e => {
+      if (expPopoverOpen) {
+        if (!e.target.closest('#expPopover, #btnExpDock, #ibarExpBtn')) {
+          closeExpPopover();
+        }
+      }
+      if (filmstripOpen) {
+        if (!e.target.closest('#filmstripPopover, #recentBadge')) {
+          closeFilmstrip();
+        }
+      }
+    });
+
+    /* ==================== Camera Connection & Device API ==================== */
     function onBackendChange() {
       refreshDevices();
     }
@@ -731,6 +2454,7 @@
         const res = await fetch('/api/devices?backend=' + encodeURIComponent(backend));
         const data = await res.json();
         const sel = document.getElementById('devSelect');
+        const prevVal = sel.value;
         sel.innerHTML = '<option value="">自动选择第一台设备</option>';
         for (const d of (data.devices || [])) {
           const opt = document.createElement('option');
@@ -738,8 +2462,12 @@
           opt.textContent = `${d.model} · ${d.serial} (${d.ip || d.transport})`;
           sel.appendChild(opt);
         }
-        if (data.error) showErr(data.error); else showErr('');
-      } catch (e) { showErr(e.message); }
+        if (prevVal) sel.value = prevVal;
+        if (data.error) showErr(data.error);
+        else showErr('');
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
     async function connectCam() {
@@ -749,26 +2477,125 @@
         const serial = document.getElementById('devSelect').value || null;
         const st = await postJson('/api/connect', { backend, serial });
         applyStatus(st);
-        showToast('相机连接成功');
-      } catch (e) { showErr(e.message); }
+        showToast('相机已连接');
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
     async function disconnectCam() {
       try {
         const st = await postJson('/api/disconnect');
         applyStatus(st);
-      } catch (e) { showErr(e.message); }
+        resetZoom();
+        showToast('已断开并释放相机（MV Viewer 可直接使用）');
+      } catch (e) {
+        showErr(e.message);
+      }
+    }
+
+    let idleReleaseSec = 15;
+    async function toggleIdleRelease() {
+      try {
+        const next = idleReleaseSec > 0 ? 0 : 15;
+        const st = await postJson('/api/idle_release/config', { idle_release_sec: next });
+        applyStatus(st);
+        showToast(next > 0 ? '已开启：关闭窗口后自动释放给 MV Viewer' : '已关闭自动释放');
+      } catch (e) {
+        showErr(e.message);
+      }
+    }
+
+    const UI_CLIENT_ID = 'ui_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+    const IS_POPUP_WINDOW = new URLSearchParams(location.search).get('popup') === '1';
+    let hasUserGesture = false;
+    let windowPinned = true;
+
+    ['pointerdown', 'keydown', 'touchstart'].forEach(evt => {
+      window.addEventListener(evt, () => { hasUserGesture = true; }, { passive: true });
+    });
+
+    async function toggleWindowPin() {
+      try {
+        const res = await postJson('/api/window/pin', { pinned: !windowPinned });
+        windowPinned = !!res.pinned;
+        syncPinBtn();
+        if (windowPinned) {
+          showToast(res.applied ? '已置顶小窗（点其他窗口不会遮挡）' : '已开启小窗置顶（独立小窗生效）');
+        } else {
+          showToast('已取消小窗置顶');
+        }
+      } catch (e) {
+        showErr(e.message);
+      }
+    }
+
+    function syncPinBtn() {
+      const btn = document.getElementById('pinBtn');
+      if (!btn) return;
+      btn.classList.toggle('active', windowPinned);
+      btn.title = windowPinned
+        ? '已置顶（图钉）：点击取消置顶'
+        : '未置顶（图钉）：点击让小窗始终保持在最前';
+    }
+
+    // Layer 1: Native browser close confirmation when page has user interaction
+    window.addEventListener('beforeunload', e => {
+      if (activeReqId || isConnected || autoRunning || swapRunning) {
+        e.preventDefault();
+        e.returnValue = '确定要关闭华睿相机工作台吗？';
+      }
+    });
+
+    // Send unload beacon ONLY on pagehide (fires after user confirms close, never when clicking Cancel)
+    let unloadBeaconSent = false;
+    function sendUiClosedBeacon() {
+      if (unloadBeaconSent) return;
+      unloadBeaconSent = true;
+      try {
+        if (navigator.sendBeacon) {
+          const url = `/api/ui/closed?cid=${encodeURIComponent(UI_CLIENT_ID)}&popup=${IS_POPUP_WINDOW ? '1' : '0'}&gesture=${hasUserGesture ? '1' : '0'}`;
+          navigator.sendBeacon(
+            url,
+            new Blob([JSON.stringify({ cid: UI_CLIENT_ID, is_popup: IS_POPUP_WINDOW, had_gesture: hasUserGesture })], { type: 'application/json' })
+          );
+        }
+      } catch {}
+    }
+    window.addEventListener('pagehide', sendUiClosedBeacon);
+
+    /* ==================== Capture & Timed Auto-Capture ==================== */
+    async function snapNow() {
+      try {
+        showErr('');
+        triggerShutterFlash();
+        const data = await postJson('/api/capture/snap');
+        applyStatus(data.status);
+        await refreshHistory(true);
+        if (data.frame) {
+          showToast(`已拍摄 #${data.frame.frame_id}`);
+        }
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
     async function toggleAuto() {
       try {
         showErr('');
         const interval = parseFloat(document.getElementById('intervalNum').value) || 2.0;
-        const st = await postJson('/api/capture/config', { auto_capture: !autoRunning, interval_sec: interval });
+        const st = await postJson('/api/capture/config', {
+          auto_capture: !autoRunning,
+          interval_sec: interval
+        });
         applyStatus(st);
-      } catch (e) { showErr(e.message); }
+        showToast(st.auto_capture ? `定时抓拍已开启（每 ${st.interval_sec}s）` : '定时抓拍已停止');
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
+    /* ==================== Auto-Swap Detection ==================== */
     async function toggleAutoSwap() {
       try {
         showErr('');
@@ -786,8 +2613,10 @@
           require_complete
         });
         applyStatus(st);
-        showToast(swapRunning ? '已开启换件自动截屏' : '已停止换件自动截屏');
-      } catch (e) { showErr(e.message); }
+        showToast(swapRunning ? '已开启换件自动拍' : '已停止换件自动拍');
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
     async function updateSwapOptions() {
@@ -796,64 +2625,15 @@
         const fg_thresh = Math.min(140, Math.max(10, parseFloat(document.getElementById('swapFgNum').value) || 24));
         const skip_empty = document.getElementById('swapSkipEmpty').checked;
         const require_complete = document.getElementById('swapRequireComplete').checked;
-        const st = await postJson('/api/auto_swap/config', { mode, fg_thresh, skip_empty, require_complete });
+        const st = await postJson('/api/auto_swap/config', {
+          mode,
+          fg_thresh,
+          skip_empty,
+          require_complete
+        });
         applyStatus(st);
-      } catch (e) { showErr(e.message); }
-    }
-
-    async function toggleWb() {
-      try {
-        showErr('');
-        const st = await postJson('/api/wb/config', { enabled: !wbEnabled });
-        applyStatus(st, false);
-        showToast(wbEnabled ? '已开启连续白平衡' : '已关闭白平衡');
-      } catch (e) { showErr(e.message); }
-    }
-
-    async function toggleDehaze() {
-      try {
-        showErr('');
-        const st = await postJson('/api/wb/config', { dehaze: !dehazeEnabled });
-        applyStatus(st, false);
-        showToast(dehazeEnabled ? '已开启去灰通透' : '已关闭去灰通透（原始亮度）');
-      } catch (e) { showErr(e.message); }
-    }
-
-    async function calibrateWbOnce() {
-      try {
-        showErr('');
-        const st = await postJson('/api/wb/config', { calibrate_once: true });
-        applyStatus(st, false);
-        showToast('已完成单次白平衡校准');
-      } catch (e) { showErr(e.message); }
-    }
-
-    function renderWb(wb) {
-      if (!wb) return;
-      wbEnabled = !!wb.enabled;
-      dehazeEnabled = wb.dehaze !== false;
-      const btn = document.getElementById('btnWbToggle');
-      const btnDehaze = document.getElementById('btnDehaze');
-      const tag = document.getElementById('wbTag');
-      btn.textContent = wbEnabled ? '连续白平衡：开' : '连续白平衡：关';
-      btn.className = wbEnabled ? 'ok mini' : 'mini';
-      btnDehaze.textContent = dehazeEnabled ? '去灰通透：开' : '去灰通透：关';
-      btnDehaze.className = dehazeEnabled ? 'ok mini' : 'mini';
-      if (!wbEnabled) {
-        tag.textContent = '已关闭';
-        tag.style.color = 'var(--muted)';
-      } else if (wb.hw_mode === 'Continuous') {
-        tag.textContent = '纯硬件连续（同 MVV）';
-        tag.style.color = '#86efac';
-      } else if (wb.hw_mode === 'Once') {
-        tag.textContent = '纯硬件单次已锁定';
-        tag.style.color = '#93c5fd';
-      } else if (wb.locked) {
-        tag.textContent = '软件单次已锁定';
-        tag.style.color = '#93c5fd';
-      } else {
-        tag.textContent = '软件白平衡兜底';
-        tag.style.color = '#fcd34d';
+      } catch (e) {
+        showErr(e.message);
       }
     }
 
@@ -862,8 +2642,10 @@
         showErr('');
         const st = await postJson('/api/auto_swap/config', { calibrate_bg: true });
         applyStatus(st);
-        showToast('已记录当前画面为空背景基准');
-      } catch (e) { showErr(e.message); }
+        showToast('已记录当前画面为空背景');
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
     async function swapClearBg() {
@@ -872,7 +2654,9 @@
         const st = await postJson('/api/auto_swap/config', { clear_bg: true });
         applyStatus(st);
         showToast('已清除背景基准');
-      } catch (e) { showErr(e.message); }
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
     async function swapReset() {
@@ -880,19 +2664,108 @@
         showErr('');
         const st = await postJson('/api/auto_swap/config', { reset: true });
         applyStatus(st);
-        showToast('已重置换件等待状态');
-      } catch (e) { showErr(e.message); }
+        showToast('已重置等待状态');
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
-    function renderAutoSwap(sw, connected) {
+    function updateBboxGeometry() {
+      const sw = lastAutoSwapState;
+      if (!isConnected || !sw || !sw.enabled) {
+        bboxOverlayEl.style.display = 'none';
+        return;
+      }
+      const mode = sw.mode || 'motion';
+      const showBox = mode === 'strict' || (mode === 'motion' && sw.has_bg_ref);
+      if (
+        !showBox ||
+        !Array.isArray(sw.bbox) ||
+        sw.bbox.length !== 4 ||
+        !sw.object_present ||
+        liveImgEl.naturalWidth <= 0
+      ) {
+        bboxOverlayEl.style.display = 'none';
+        return;
+      }
+
+      const vpRect = viewportEl.getBoundingClientRect();
+      const imgRect = liveImgEl.getBoundingClientRect();
+      if (imgRect.width <= 0 || imgRect.height <= 0) {
+        bboxOverlayEl.style.display = 'none';
+        return;
+      }
+
+      const natRatio = liveImgEl.naturalWidth / liveImgEl.naturalHeight;
+      const elemRatio = imgRect.width / imgRect.height;
+      let drawW = imgRect.width;
+      let drawH = imgRect.height;
+      let offX = 0;
+      let offY = 0;
+      if (elemRatio > natRatio) {
+        drawW = imgRect.height * natRatio;
+        offX = (imgRect.width - drawW) / 2;
+      } else {
+        drawH = imgRect.width / natRatio;
+        offY = (imgRect.height - drawH) / 2;
+      }
+
+      const imgLeft = (imgRect.left - vpRect.left) + offX;
+      const imgTop = (imgRect.top - vpRect.top) + offY;
+      const [x0, y0, x1, y1] = sw.bbox;
+
+      const boxLeft = imgLeft + x0 * drawW;
+      const boxTop = imgTop + y0 * drawH;
+      bboxOverlayEl.style.left = `${boxLeft.toFixed(1)}px`;
+      bboxOverlayEl.style.top = `${boxTop.toFixed(1)}px`;
+      bboxOverlayEl.style.width = `${Math.max(8, (x1 - x0) * drawW).toFixed(1)}px`;
+      bboxOverlayEl.style.height = `${Math.max(8, (y1 - y0) * drawH).toFixed(1)}px`;
+
+      if (boxTop < 26) {
+        bboxTagEl.style.top = '4px';
+        bboxTagEl.style.left = '4px';
+      } else {
+        bboxTagEl.style.top = '-21px';
+        bboxTagEl.style.left = '-1.5px';
+      }
+
+      const isPartial = mode === 'strict' && !sw.object_complete;
+      bboxOverlayEl.classList.toggle('partial', isPartial);
+      if (isPartial) {
+        bboxTagEl.textContent = '未完整入镜';
+      } else if (sw.state === 'stabilizing') {
+        bboxTagEl.textContent = `静止 ${(sw.stable_elapsed_sec || 0).toFixed(1)} / ${Number(sw.hold_sec || 1).toFixed(1)}s`;
+      } else if (sw.state === 'moving') {
+        bboxTagEl.textContent = '变动中';
+      } else {
+        bboxTagEl.textContent = sw.last_capture_id ? `已抓拍 #${sw.last_capture_id}` : '待下次变动';
+      }
+      bboxOverlayEl.style.display = 'block';
+    }
+
+    function renderAutoSwap(sw) {
       if (!sw) return;
+      lastAutoSwapState = sw;
       swapRunning = !!sw.enabled;
-      const btn = document.getElementById('btnSwap');
-      btn.textContent = swapRunning ? '停止换件自动拍' : '开启换件自动拍';
-      btn.className = swapRunning ? 'danger' : 'ok';
-      document.getElementById('swapTag').textContent = swapRunning
-        ? `已触发 ${sw.trigger_count ?? 0} 次`
-        : '已停止';
+
+      const dockBtn = document.getElementById('btnAutoSwapDock');
+      const swSwitch = document.getElementById('btnSwapSwitch');
+      const swapTag = document.getElementById('swapTag');
+      const isCounting = swapRunning && sw.state === 'stabilizing';
+      const pct = isCounting
+        ? Math.min(100, Math.round(((sw.stable_elapsed_sec || 0) / Math.max(0.1, sw.hold_sec || 1.0)) * 100))
+        : 0;
+
+      dockBtn.classList.toggle('active', swapRunning);
+      dockBtn.classList.toggle('swap-on', swapRunning);
+      dockBtn.classList.toggle('swap-counting', isCounting);
+      document.getElementById('dockSwapProgress').style.width = `${pct}%`;
+
+      swSwitch.classList.toggle('on', swapRunning);
+      swSwitch.setAttribute('aria-checked', String(swapRunning));
+      swapTag.textContent = swapRunning ? `已触发 ${sw.trigger_count ?? 0} 次` : '已停止';
+      swapTag.className = 'section-meta' + (swapRunning ? ' live' : '');
+
       const mode = sw.mode || 'motion';
       if (document.activeElement?.id !== 'swapModeSelect') {
         document.getElementById('swapModeSelect').value = mode;
@@ -900,83 +2773,234 @@
       document.getElementById('swapSkipEmptyRow').style.display = mode === 'motion' ? 'flex' : 'none';
       document.getElementById('swapCompleteRow').style.display = mode === 'strict' ? 'flex' : 'none';
       document.getElementById('swapSkipEmpty').checked = sw.skip_empty !== false;
-
-      document.getElementById('swapStatus').textContent = sw.bg_stale_hint
-        ? `${sw.status_text || '未开启'}（${sw.bg_stale_hint}）`
-        : (sw.status_text || '未开启');
-      const modeLabel = mode === 'motion' ? '变动静止即拍' : '严格完整入镜';
-      const bgLabel = sw.has_bg_ref ? `已校准(${sw.bg_calib_frames || 1}帧)` : '未校准';
-      document.getElementById('swapDiag').textContent =
-        `模式：${modeLabel} ｜ 背景：${bgLabel} ｜ 占比：${((sw.fg_ratio || 0) * 100).toFixed(2)}%`;
+      document.getElementById('swapRequireComplete').checked = sw.require_complete !== false;
       document.getElementById('btnClearBg').disabled = !sw.has_bg_ref;
+
       if (document.activeElement?.id !== 'swapHoldNum') {
         document.getElementById('swapHoldNum').value = Number(sw.hold_sec ?? 1.0).toFixed(1);
       }
       if (document.activeElement?.id !== 'swapFgNum') {
         document.getElementById('swapFgNum').value = Math.round(sw.fg_thresh ?? 24);
       }
-      document.getElementById('swapRequireComplete').checked = sw.require_complete !== false;
-      const pct = swapRunning && sw.state === 'stabilizing'
-        ? Math.min(100, Math.round(((sw.stable_elapsed_sec || 0) / Math.max(0.1, sw.hold_sec || 1.0)) * 100))
-        : 0;
-      document.getElementById('swapBarFill').style.width = `${pct}%`;
 
-      // Draw pixel-exact bounding box in strict mode (or subtle reference in motion mode if bg is calibrated)
-      const box = document.getElementById('bboxOverlay');
-      const tag = document.getElementById('bboxTag');
-      const img = document.getElementById('liveImg');
-      const showBox = mode === 'strict' || (mode === 'motion' && sw.has_bg_ref);
-      if (connected && swapRunning && showBox && Array.isArray(sw.bbox) && sw.bbox.length === 4 && sw.object_present && img.naturalWidth > 0 && img.clientWidth > 0) {
-        const [x0, y0, x1, y1] = sw.bbox;
-        const elemW = img.clientWidth;
-        const elemH = img.clientHeight;
-        const natRatio = img.naturalWidth / img.naturalHeight;
-        const elemRatio = elemW / elemH;
-        let drawW = elemW, drawH = elemH, offX = 0, offY = 0;
-        if (elemRatio > natRatio) {
-          drawW = elemH * natRatio;
-          offX = (elemW - drawW) / 2;
-        } else {
-          drawH = elemW / natRatio;
-          offY = (elemH - drawH) / 2;
-        }
-        box.style.left = `${(offX + x0 * drawW).toFixed(1)}px`;
-        box.style.top = `${(offY + y0 * drawH).toFixed(1)}px`;
-        box.style.width = `${Math.max(8, (x1 - x0) * drawW).toFixed(1)}px`;
-        box.style.height = `${Math.max(8, (y1 - y0) * drawH).toFixed(1)}px`;
-        const isPartial = mode === 'strict' && !sw.object_complete;
-        box.classList.toggle('partial', isPartial);
-        if (isPartial) {
-          tag.textContent = '未完整入镜';
-        } else if (sw.state === 'stabilizing') {
-          tag.textContent = `静止 ${(sw.stable_elapsed_sec || 0).toFixed(1)}/${Number(sw.hold_sec || 1).toFixed(1)}s`;
+      /* Compact single diagnostic readout in drawer */
+      const bgLabel = sw.has_bg_ref ? `已校准(${sw.bg_calib_frames || 1}帧)` : '未校准';
+      const diagEl = document.getElementById('swapDiag');
+      const baseDiag = `背景:${bgLabel} · 前景:${((sw.fg_ratio || 0) * 100).toFixed(2)}% · 帧差:${Number(sw.frame_diff || 0).toFixed(1)}`;
+      diagEl.textContent = baseDiag;
+      if (sw.bg_stale_hint) {
+        const staleSpan = document.createElement('span');
+        staleSpan.className = 'diag-stale';
+        staleSpan.textContent = sw.bg_stale_hint;
+        diagEl.appendChild(staleSpan);
+      }
+
+      /* Minimal floating status chip above dock */
+      const chip = document.getElementById('swapFloatChip');
+      const chipDot = document.getElementById('swapChipDot');
+      const chipText = document.getElementById('swapChipText');
+      const staleLink = document.getElementById('swapStaleLink');
+
+      if (swapRunning) {
+        chip.classList.add('show');
+        let dotClass = '';
+        let label = '';
+        const stText = sw.status_text || '';
+        if (sw.state === 'stabilizing') {
+          dotClass = 'amber';
+          label = `静止 ${(sw.stable_elapsed_sec || 0).toFixed(1)} / ${Number(sw.hold_sec || 1.0).toFixed(1)}s`;
         } else if (sw.state === 'moving') {
-          tag.textContent = '变动中...';
+          dotClass = 'amber';
+          label = '画面变动 · 等待静止';
+        } else if (sw.state === 'partial') {
+          dotClass = 'amber';
+          label = stText.includes('遮挡') ? '画面遮挡' : '未完整入镜';
+        } else if (stText.includes('空台面')) {
+          dotClass = 'muted';
+          label = '已跳过空台面';
+        } else if (stText.includes('相同')) {
+          dotClass = 'muted';
+          label = '画面相同 · 已跳过';
+        } else if (sw.last_capture_id) {
+          dotClass = '';
+          label = `已抓拍 #${sw.last_capture_id} · 待换件`;
         } else {
-          tag.textContent = '已截屏 · 待下次变动';
+          dotClass = '';
+          label = `自动拍就绪 · ${Number(sw.hold_sec || 1.0).toFixed(1)}s`;
         }
-        box.style.display = 'block';
+        chipDot.className = 'swap-chip-dot' + (dotClass ? ' ' + dotClass : '');
+        chipText.textContent = label;
+        staleLink.style.display = sw.bg_stale_hint ? 'inline' : 'none';
       } else {
-        box.style.display = 'none';
+        chip.classList.remove('show');
+      }
+
+      updateBboxGeometry();
+    }
+
+    /* ==================== White Balance & Image Quality ==================== */
+    async function toggleWb() {
+      try {
+        showErr('');
+        const st = await postJson('/api/wb/config', { enabled: !wbEnabled });
+        applyStatus(st, false);
+        showToast(wbEnabled ? '已开启连续白平衡' : '已关闭白平衡');
+      } catch (e) {
+        showErr(e.message);
       }
     }
 
-    async function snapNow() {
+    async function toggleDehaze() {
       try {
         showErr('');
-        const data = await postJson('/api/capture/snap');
-        applyStatus(data.status);
-        await refreshHistory();
-      } catch (e) { showErr(e.message); }
+        const st = await postJson('/api/wb/config', { dehaze: !dehazeEnabled });
+        applyStatus(st, false);
+        showToast(dehazeEnabled ? '已开启去灰通透' : '已关闭去灰通透');
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
-    /* Interactive Capture Confirmation Controls */
+    async function calibrateWbOnce() {
+      try {
+        showErr('');
+        const st = await postJson('/api/wb/config', { calibrate_once: true });
+        applyStatus(st, false);
+        showToast('单次白平衡校准完成');
+      } catch (e) {
+        showErr(e.message);
+      }
+    }
+
+    function renderWb(wb) {
+      if (!wb) return;
+      wbEnabled = !!wb.enabled;
+      dehazeEnabled = wb.dehaze !== false;
+
+      const wbBtn = document.getElementById('btnWbToggle');
+      const dhBtn = document.getElementById('btnDehaze');
+      const tag = document.getElementById('wbTag');
+
+      wbBtn.classList.toggle('on', wbEnabled);
+      wbBtn.setAttribute('aria-checked', String(wbEnabled));
+      dhBtn.classList.toggle('on', dehazeEnabled);
+      dhBtn.setAttribute('aria-checked', String(dehazeEnabled));
+
+      if (!wbEnabled) {
+        tag.textContent = '已关闭';
+        tag.className = 'section-meta';
+      } else if (wb.hw_mode === 'Continuous') {
+        tag.textContent = '纯硬件连续';
+        tag.className = 'section-meta live';
+      } else if (wb.hw_mode === 'Once') {
+        tag.textContent = '硬件单次锁定';
+        tag.className = 'section-meta';
+      } else if (wb.locked) {
+        tag.textContent = '软件单次锁定';
+        tag.className = 'section-meta';
+      } else {
+        tag.textContent = '软件白平衡兜底';
+        tag.className = 'section-meta amber';
+      }
+    }
+
+    /* ==================== Exposure & Gain Controls ==================== */
+    function highlightExpPreset(us) {
+      const rounded = Math.round(Number(us) || 0);
+      document.querySelectorAll('#expPresets .preset-btn').forEach(btn => {
+        btn.classList.toggle('active', Number(btn.dataset.us) === rounded);
+      });
+    }
+
+    function scheduleParams() {
+      lastParamEditTs = Date.now();
+      clearTimeout(paramTimer);
+      paramTimer = setTimeout(async () => {
+        try {
+          const exp = parseFloat(document.getElementById('expNum').value);
+          const gain = parseFloat(document.getElementById('gainNum').value);
+          const st = await postJson('/api/params', { exposure_us: exp, gain });
+          applyStatus(st, false);
+        } catch (e) {
+          showErr(e.message);
+        }
+      }, 120);
+    }
+
+    function setExpPreset(val) {
+      const numEl = document.getElementById('expNum');
+      const sliderEl = document.getElementById('expSlider');
+      const clamped = Math.min(Number(numEl.max) || 1000000, Math.max(Number(numEl.min) || 16, val));
+      numEl.value = clamped;
+      sliderEl.value = Math.min(Number(sliderEl.max), Math.max(Number(sliderEl.min), clamped));
+      updateSliderFill(sliderEl);
+      highlightExpPreset(clamped);
+      document.getElementById('hudExp').textContent = formatExpCompact(clamped);
+      scheduleParams();
+    }
+
+    document.getElementById('expSlider').addEventListener('input', e => {
+      const val = Number(e.target.value);
+      document.getElementById('expNum').value = val;
+      updateSliderFill(e.target);
+      highlightExpPreset(val);
+      document.getElementById('hudExp').textContent = formatExpCompact(val);
+      scheduleParams();
+    });
+
+    document.getElementById('expNum').addEventListener('change', e => {
+      const slider = document.getElementById('expSlider');
+      const val = Math.min(Number(e.target.max) || 1000000, Math.max(Number(e.target.min) || 16, Number(e.target.value) || 10000));
+      e.target.value = Math.round(val);
+      slider.value = Math.min(Number(slider.max), Math.max(Number(slider.min), val));
+      updateSliderFill(slider);
+      highlightExpPreset(val);
+      document.getElementById('hudExp').textContent = formatExpCompact(val);
+      scheduleParams();
+    });
+
+    document.getElementById('gainSlider').addEventListener('input', e => {
+      const val = Number(e.target.value);
+      document.getElementById('gainNum').value = val.toFixed(1);
+      updateSliderFill(e.target);
+      document.getElementById('hudGain').textContent = val.toFixed(1);
+      scheduleParams();
+    });
+
+    document.getElementById('gainNum').addEventListener('change', e => {
+      const slider = document.getElementById('gainSlider');
+      const val = Math.min(Number(e.target.max) || 32, Math.max(Number(e.target.min) || 1, Number(e.target.value) || 1));
+      e.target.value = val.toFixed(1);
+      slider.value = Math.min(Number(slider.max), Math.max(Number(slider.min), val));
+      updateSliderFill(slider);
+      document.getElementById('hudGain').textContent = val.toFixed(1);
+      scheduleParams();
+    });
+
+    document.getElementById('intervalNum').addEventListener('change', e => {
+      const val = Math.min(60, Math.max(0.5, Number(e.target.value) || 2.0));
+      e.target.value = val.toFixed(1);
+      postJson('/api/capture/config', { interval_sec: val }).catch(() => {});
+    });
+
+    document.getElementById('swapHoldNum').addEventListener('change', e => {
+      const val = Math.min(10, Math.max(0.3, Number(e.target.value) || 1.0));
+      e.target.value = val.toFixed(1);
+      postJson('/api/auto_swap/config', { hold_sec: val }).catch(() => {});
+    });
+
+    document.getElementById('swapFgNum').addEventListener('change', () => {
+      updateSwapOptions();
+    });
+
+    /* ==================== Interactive Capture Bar ==================== */
     function selectInteractiveMode(mode) {
       interactiveMode = mode;
       document.getElementById('modeSingle').classList.toggle('selected', mode === 'single');
       document.getElementById('modeInterval').classList.toggle('selected', mode === 'interval');
       document.getElementById('modeLatest').classList.toggle('selected', mode === 'latest');
       document.getElementById('burstOpts').classList.toggle('show', mode === 'interval');
+      if (expPopoverOpen) positionExpPopover();
     }
 
     function renderInteractive(req) {
@@ -984,17 +3008,24 @@
       if (!req) {
         if (activeReqId) {
           activeReqId = null;
+          activeReqStatus = null;
           document.title = BASE_TITLE;
         }
         bar.className = 'interactive-bar';
+        document.body.classList.remove('has-interactive');
+        if (expPopoverOpen) positionExpPopover();
         return;
       }
 
       const isNew = req.request_id !== activeReqId;
       activeReqId = req.request_id;
+      activeReqStatus = req.status;
+      document.body.classList.add('has-interactive');
       bar.className = 'interactive-bar active' + (req.status === 'capturing' ? ' capturing' : '');
-      document.getElementById('ibarPrompt').textContent = req.prompt || '请调整画面后决定拍摄方式';
-      document.getElementById('ibarMeta').textContent = `ID: ${req.request_id} · ${req.created_at}`;
+
+      const promptEl = document.getElementById('ibarPrompt');
+      promptEl.textContent = req.prompt || '请调整画面与曝光后确认回传';
+      promptEl.title = `${req.prompt || ''} (${req.request_id} · ${req.created_at})`;
 
       if (isNew) {
         selectInteractiveMode(req.default_mode || 'single');
@@ -1008,17 +3039,16 @@
         }
       }
 
+      const pill = document.getElementById('ibarPill');
+      const pillText = document.getElementById('ibarPillText');
       const pendingControls = document.getElementById('ibarPendingControls');
       const pendingBottom = document.getElementById('ibarPendingBottom');
       const progressWrap = document.getElementById('ibarProgress');
-      const pill = document.getElementById('ibarPill');
-      const heading = document.getElementById('ibarHeading');
 
       if (req.status === 'capturing') {
-        document.title = `【连拍中 ${req.progress_done}/${req.progress_total}】华睿相机工作台`;
-        pill.textContent = '拍摄中';
-        pill.className = 'pill-live warn';
-        heading.textContent = '正在执行拍摄并准备回传给 ViMo X（期间可继续移动工件）';
+        document.title = `[${req.progress_done}/${req.progress_total}] ${BASE_TITLE}`;
+        pill.className = 'ibar-pill warn';
+        pillText.textContent = '拍摄中';
         pendingControls.style.display = 'none';
         pendingBottom.style.display = 'none';
         progressWrap.classList.add('show');
@@ -1027,23 +3057,27 @@
         document.getElementById('ibarProgressText').textContent = `已拍 ${req.progress_done} / ${total} 帧`;
         document.getElementById('ibarProgressFill').style.width = `${pct}%`;
       } else {
-        document.title = '【待确认拍摄】华睿相机工作台';
-        pill.textContent = 'AI 请求拍图';
-        pill.className = 'pill-live';
-        heading.textContent = '请边看画面边调整工件与曝光，确认后将立刻回传 AI';
+        document.title = `[AI 请求] ${BASE_TITLE}`;
+        pill.className = 'ibar-pill';
+        pillText.textContent = 'AI 请求';
         pendingControls.style.display = 'flex';
         pendingBottom.style.display = 'flex';
         progressWrap.classList.remove('show');
       }
+
+      if (expPopoverOpen) positionExpPopover();
     }
 
     async function confirmInteractive() {
-      if (!activeReqId) return;
+      if (!activeReqId || activeReqStatus === 'capturing') return;
       try {
         showErr('');
-        const count = interactiveMode === 'interval' ? (parseInt(document.getElementById('ibarCount').value, 10) || 3) : 1;
-        const interval_sec = parseFloat(document.getElementById('ibarInterval').value) || 2.0;
+        const count = interactiveMode === 'interval'
+          ? Math.max(2, Math.min(6, parseInt(document.getElementById('ibarCount').value, 10) || 3))
+          : 1;
+        const interval_sec = Math.max(0.5, Math.min(15, parseFloat(document.getElementById('ibarInterval').value) || 2.0));
         const note = document.getElementById('ibarNote').value.trim();
+        if (interactiveMode === 'single') triggerShutterFlash();
         const data = await postJson('/api/interactive/confirm', {
           request_id: activeReqId,
           mode: interactiveMode,
@@ -1053,9 +3087,11 @@
         });
         renderInteractive(data.request);
         if (interactiveMode !== 'interval') {
-          showToast('已确认拍摄，正在回传图像给 ViMo X...');
+          showToast('已确认拍摄，正在回传 ViMo X');
         }
-      } catch (e) { showErr(e.message); }
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
     async function cancelInteractive() {
@@ -1065,74 +3101,73 @@
         const note = document.getElementById('ibarNote').value.trim();
         await postJson('/api/interactive/cancel', { request_id: activeReqId, note });
         renderInteractive(null);
-        showToast('已取消本次拍摄并通知 ViMo X');
-      } catch (e) { showErr(e.message); }
+        showToast('已取消本次拍摄');
+      } catch (e) {
+        showErr(e.message);
+      }
     }
 
+    /* ==================== Keyboard Shortcuts ==================== */
     document.addEventListener('keydown', e => {
-      if (!activeReqId) return;
+      const tag = document.activeElement?.tagName || '';
+      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+
       if (e.key === 'Escape') {
-        cancelInteractive();
-      } else if (e.key === 'Enter' && (e.ctrlKey || document.activeElement?.tagName !== 'INPUT')) {
-        confirmInteractive();
+        if (lightboxEl.classList.contains('show')) {
+          e.preventDefault();
+          closeLightbox();
+          return;
+        }
+        if (drawerOpen) {
+          e.preventDefault();
+          closeDrawer();
+          return;
+        }
+        if (expPopoverOpen) {
+          e.preventDefault();
+          closeExpPopover();
+          return;
+        }
+        if (filmstripOpen) {
+          e.preventDefault();
+          closeFilmstrip();
+          return;
+        }
+        if (activeReqId) {
+          e.preventDefault();
+          cancelInteractive();
+          return;
+        }
+      }
+
+      if (lightboxEl.classList.contains('show')) {
+        if (e.key === 'ArrowLeft') { e.preventDefault(); stepLightbox(-1); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); stepLightbox(1); }
+        return;
+      }
+
+      if (e.key === 'Enter' && activeReqId && activeReqStatus === 'pending') {
+        const insideIbar = !!document.activeElement?.closest('#interactiveBar');
+        if (!isTyping || insideIbar || e.ctrlKey) {
+          e.preventDefault();
+          confirmInteractive();
+          return;
+        }
+      }
+
+      if (e.code === 'Space' && !isTyping && !activeReqId && !drawerOpen && !expPopoverOpen) {
+        e.preventDefault();
+        if (document.activeElement && document.activeElement.tagName === 'BUTTON') {
+          document.activeElement.blur();
+        }
+        snapNow();
       }
     });
 
-    /* Exposure & Gain Live Controls */
-    function scheduleParams() {
-      clearTimeout(paramTimer);
-      paramTimer = setTimeout(async () => {
-        try {
-          const exp = parseFloat(document.getElementById('expNum').value);
-          const gain = parseFloat(document.getElementById('gainNum').value);
-          const st = await postJson('/api/params', { exposure_us: exp, gain });
-          applyStatus(st, false);
-        } catch (e) { showErr(e.message); }
-      }, 140);
-    }
-
-    function setExpPreset(val) {
-      document.getElementById('expNum').value = val;
-      document.getElementById('expSlider').value = Math.min(100000, val);
-      scheduleParams();
-    }
-
-    document.getElementById('expSlider').addEventListener('input', e => {
-      document.getElementById('expNum').value = e.target.value;
-      scheduleParams();
-    });
-    document.getElementById('expNum').addEventListener('change', e => {
-      const slider = document.getElementById('expSlider');
-      slider.value = Math.min(Number(slider.max), Math.max(Number(slider.min), Number(e.target.value) || 10000));
-      scheduleParams();
-    });
-    document.getElementById('gainSlider').addEventListener('input', e => {
-      document.getElementById('gainNum').value = e.target.value;
-      scheduleParams();
-    });
-    document.getElementById('gainNum').addEventListener('change', e => {
-      const slider = document.getElementById('gainSlider');
-      slider.value = Math.min(Number(slider.max), Math.max(Number(slider.min), Number(e.target.value) || 1));
-      scheduleParams();
-    });
-    document.getElementById('intervalSlider').addEventListener('input', e => {
-      document.getElementById('intervalNum').value = e.target.value;
-      postJson('/api/capture/config', { interval_sec: parseFloat(e.target.value) }).catch(() => {});
-    });
-    document.getElementById('intervalNum').addEventListener('change', e => {
-      document.getElementById('intervalSlider').value = Math.min(30, Math.max(0.5, Number(e.target.value) || 2));
-      postJson('/api/capture/config', { interval_sec: parseFloat(e.target.value) }).catch(() => {});
-    });
-    document.getElementById('swapHoldNum').addEventListener('change', e => {
-      const val = Math.min(10, Math.max(0.3, Number(e.target.value) || 1.0));
-      e.target.value = val.toFixed(1);
-      postJson('/api/auto_swap/config', { hold_sec: val }).catch(() => {});
-    });
-    document.getElementById('swapFgNum').addEventListener('change', () => {
-      updateSwapOptions();
-    });
-
+    /* ==================== Status Sync & History ==================== */
     function applyStatus(st, syncInputs = true) {
+      if (!st) return;
+
       if (!backendInitialized && st.backend) {
         document.getElementById('backendSelect').value = st.backend;
         backendInitialized = true;
@@ -1142,112 +3177,218 @@
       if (st.version) {
         document.getElementById('verBadge').textContent = 'v' + st.version;
       }
-      const dot = document.getElementById('statusDot');
-      dot.classList.toggle('on', !!st.connected);
+
+      isConnected = !!st.connected;
+      document.getElementById('statusDot').classList.toggle('on', isConnected);
+
       const dev = st.device || {};
-      document.getElementById('devBadge').textContent = st.connected
-        ? `${dev.model || '已连接'} (${dev.serial || ''})`
-        : '未连接';
-      document.getElementById('devMeta').innerHTML =
-        `型号：<b>${dev.model || '-'}</b><br>序列号：<b>${dev.serial || '-'}</b> ｜ 接口：<b>${dev.ip || dev.transport || '-'}</b>`;
+      const devBadge = document.getElementById('devBadge');
+      if (isConnected) {
+        const label = dev.serial ? `${dev.model || '已连接'} · ${dev.serial}` : (dev.model || '已连接');
+        devBadge.textContent = label;
+        devBadge.title = label;
+        devBadge.classList.remove('offline');
+      } else {
+        devBadge.textContent = '未连接';
+        devBadge.title = '相机未连接';
+        devBadge.classList.add('offline');
+      }
+
+      document.getElementById('metaModel').textContent = dev.model || '-';
+      document.getElementById('metaSerial').textContent = dev.serial || '-';
+      document.getElementById('metaInterface').textContent = dev.ip || dev.transport || '-';
+
+      const btnConn = document.getElementById('btnConnect');
+      const btnDisc = document.getElementById('btnDisconnect');
+      btnConn.className = isConnected ? 'btn btn-ghost' : 'btn btn-primary';
+      btnDisc.className = isConnected ? 'btn btn-danger-ghost' : 'btn btn-ghost';
+      btnDisc.disabled = !isConnected;
+
+      idleReleaseSec = Number(st.idle_release_sec ?? 15);
+      const btnIdle = document.getElementById('btnIdleRelease');
+      if (btnIdle) {
+        const idleOn = idleReleaseSec > 0;
+        btnIdle.classList.toggle('on', idleOn);
+        btnIdle.setAttribute('aria-checked', String(idleOn));
+      }
+
+      if (typeof st.window_pinned === 'boolean') {
+        windowPinned = st.window_pinned;
+        syncPinBtn();
+      }
+
+      const emptyTitleEl = document.getElementById('emptyTitle');
+      const emptySubEl = document.getElementById('emptySub');
+      if (emptyTitleEl && emptySubEl) {
+        if (st.auto_released) {
+          emptyTitleEl.textContent = '相机已自动释放';
+          emptySubEl.textContent = '未占用设备，MV Viewer 可直接使用；需要时点下方重新连接';
+        } else {
+          emptyTitleEl.textContent = '相机待机中（未占用）';
+          emptySubEl.textContent = 'MV Viewer 可直接使用；连接前请先在 MV Viewer 断开';
+        }
+      }
 
       document.getElementById('hudFps').textContent = (st.preview_fps ?? 0).toFixed(1);
-      document.getElementById('hudExp').textContent = Math.round(st.exposure_us ?? 10000);
-      document.getElementById('hudGain').textContent = Number(st.gain ?? 1.0).toFixed(1);
-      document.getElementById('capCount').textContent = st.total_captured ?? 0;
+      const expUs = st.exposure_us ?? 10000;
+      const gainVal = Number(st.gain ?? 1.0);
+      const recentlyEdited = (Date.now() - lastParamEditTs) < 600;
+      if (!recentlyEdited) {
+        document.getElementById('hudExp').textContent = formatExpCompact(expUs);
+        document.getElementById('hudExpWrap').title = `曝光时间 ${Math.round(expUs).toLocaleString()} µs`;
+        document.getElementById('hudGain').textContent = gainVal.toFixed(1);
+      }
 
-      // Sync dynamic hardware ranges
+      const totalCap = st.total_captured ?? 0;
+      document.getElementById('capCount').textContent = `#${totalCap}`;
+      document.getElementById('filmCount').textContent = String(totalCap);
+
+      /* Dynamic hardware exposure/gain ranges */
       if (Array.isArray(st.exposure_range) && st.exposure_range.length === 2) {
         const [emin, emax] = st.exposure_range;
-        document.getElementById('expLabel').textContent = `曝光时间（${Math.round(emin)} – ${Math.round(emax).toLocaleString()} us）`;
+        const sMin = emax > 200 ? Math.max(emin, 100) : emin;
+        const sMax = Math.max(sMin + 1, Math.min(emax, 100000));
+        document.getElementById('expLabel').textContent = `${Math.round(emin)} – ${Math.round(emax).toLocaleString()} µs`;
         document.getElementById('expNum').min = emin;
         document.getElementById('expNum').max = emax;
-        document.getElementById('expSlider').min = Math.max(emin, 100);
-        document.getElementById('expSlider').max = Math.min(emax, 100000);
+        document.getElementById('expSlider').min = sMin;
+        document.getElementById('expSlider').max = sMax;
       }
       if (Array.isArray(st.gain_range) && st.gain_range.length === 2) {
         const [gmin, gmax] = st.gain_range;
-        document.getElementById('gainLabel').textContent = `增益 Gain（${gmin.toFixed(1)} – ${gmax.toFixed(1)}）`;
+        document.getElementById('gainLabel').textContent = `${Number(gmin).toFixed(1)} – ${Number(gmax).toFixed(1)}`;
         document.getElementById('gainNum').min = gmin;
         document.getElementById('gainNum').max = gmax;
         document.getElementById('gainSlider').min = gmin;
         document.getElementById('gainSlider').max = gmax;
       }
 
+      /* Timed auto-capture status */
       autoRunning = !!st.auto_capture;
-      document.getElementById('hudAuto').textContent = autoRunning ? `每 ${st.interval_sec}s` : '暂停';
-      document.getElementById('autoTag').textContent = autoRunning ? `运行中 (${st.interval_sec}s)` : '已停止';
+      const timedChip = document.getElementById('timedChip');
+      timedChip.classList.toggle('show', autoRunning);
+      document.getElementById('timedChipText').textContent = `${st.interval_sec ?? 2.0}s`;
+      const autoTag = document.getElementById('autoTag');
+      autoTag.textContent = autoRunning ? `每 ${st.interval_sec}s` : '已停止';
+      autoTag.className = 'section-meta' + (autoRunning ? ' live' : '');
       const btnAuto = document.getElementById('btnAuto');
-      btnAuto.textContent = autoRunning ? '暂停连续抓拍' : '开始连续抓拍';
-      btnAuto.className = autoRunning ? 'danger' : 'ok';
+      btnAuto.classList.toggle('on', autoRunning);
+      btnAuto.setAttribute('aria-checked', String(autoRunning));
 
-      if (syncInputs && document.activeElement?.tagName !== 'INPUT') {
-        document.getElementById('expNum').value = Math.round(st.exposure_us ?? 10000);
-        document.getElementById('expSlider').value = Math.min(Number(document.getElementById('expSlider').max), Math.round(st.exposure_us ?? 10000));
-        document.getElementById('gainNum').value = Number(st.gain ?? 1.0).toFixed(1);
-        document.getElementById('gainSlider').value = Number(st.gain ?? 1.0).toFixed(1);
-        document.getElementById('intervalNum').value = st.interval_sec ?? 2.0;
-        document.getElementById('intervalSlider').value = Math.min(30, st.interval_sec ?? 2.0);
+      /* Sync inputs when user is not actively editing */
+      const activeId = document.activeElement?.id || '';
+      if (syncInputs && !recentlyEdited) {
+        if (activeId !== 'expNum' && activeId !== 'expSlider') {
+          const expSlider = document.getElementById('expSlider');
+          document.getElementById('expNum').value = Math.round(expUs);
+          expSlider.value = Math.min(Number(expSlider.max), Math.max(Number(expSlider.min), Math.round(expUs)));
+          updateSliderFill(expSlider);
+          highlightExpPreset(expUs);
+        }
+        if (activeId !== 'gainNum' && activeId !== 'gainSlider') {
+          const gainSlider = document.getElementById('gainSlider');
+          document.getElementById('gainNum').value = gainVal.toFixed(1);
+          gainSlider.value = Math.min(Number(gainSlider.max), Math.max(Number(gainSlider.min), gainVal));
+          updateSliderFill(gainSlider);
+        }
+      }
+      if (syncInputs && activeId !== 'intervalNum') {
+        document.getElementById('intervalNum').value = Number(st.interval_sec ?? 2.0).toFixed(1);
       }
 
-      const img = document.getElementById('liveImg');
-      const empty = document.getElementById('emptyHint');
-      if (st.connected) {
+      /* Live MJPEG Stream Toggle */
+      const emptyEl = document.getElementById('emptyHint');
+      if (isConnected) {
         if (!streamAttached) {
-          img.src = '/api/stream?t=' + Date.now();
+          liveImgEl.src = '/api/stream?t=' + Date.now();
           streamAttached = true;
         }
-        img.style.display = 'block';
-        empty.style.display = 'none';
+        liveImgEl.style.display = 'block';
+        emptyEl.style.display = 'none';
       } else {
         if (streamAttached) {
-          img.src = '';
+          clearTimeout(streamRetryTimer);
+          liveImgEl.src = '';
           streamAttached = false;
         }
-        img.style.display = 'none';
-        empty.style.display = 'block';
+        liveImgEl.style.display = 'none';
+        emptyEl.style.display = 'flex';
       }
+      viewportEl.classList.toggle('can-pan', isConnected && zoom > 1.0);
 
-      renderAutoSwap(st.auto_swap, st.connected);
+      renderAutoSwap(st.auto_swap);
       renderWb(st.white_balance);
       renderInteractive(st.active_interactive || null);
-      if (st.last_error) showErr(st.last_error);
-    }
 
-    async function refreshHistory() {
-      const res = await fetch('/api/history');
-      const data = await res.json();
-      const box = document.getElementById('thumbs');
-      box.innerHTML = '';
-      for (const item of (data.items || [])) {
-        const div = document.createElement('div');
-        div.className = 'thumb';
-        div.title = `#${item.frame_id} ${item.timestamp}\n${item.file_path}`;
-        div.innerHTML = `<img src="${item.image_url}" alt="frame ${item.frame_id}"><span>#${item.frame_id} ${item.timestamp.slice(11, 19)}</span>`;
-        div.onclick = () => {
-          document.getElementById('modalImg').src = item.image_url;
-          document.getElementById('modal').style.display = 'flex';
-        };
-        box.appendChild(div);
+      if (st.last_error) {
+        showErr(st.last_error, true);
+      } else {
+        dismissedServerError = '';
       }
     }
 
-    async function poll() {
+    async function refreshHistory(pulse = false) {
       try {
-        const res = await fetch('/api/status?ui=1');
-        const st = await res.json();
-        const hadActive = !!activeReqId;
-        applyStatus(st);
-        if (hadActive && !st.active_interactive && (st.total_captured ?? 0) !== lastHistoryCount) {
-          showToast('拍摄完成，图像已回传给 ViMo X');
-        }
-        if ((st.total_captured ?? 0) !== lastHistoryCount) {
-          lastHistoryCount = st.total_captured ?? 0;
-          await refreshHistory();
+        const res = await fetch('/api/history');
+        const data = await res.json();
+        historyItems = data.items || [];
+        const badge = document.getElementById('recentBadge');
+        const badgeImg = document.getElementById('recentBadgeImg');
+        const box = document.getElementById('thumbs');
+        box.innerHTML = '';
+
+        if (historyItems.length > 0) {
+          badge.classList.add('show');
+          badgeImg.src = historyItems[0].image_url;
+          if (pulse) {
+            badge.classList.remove('pulse');
+            void badge.offsetWidth;
+            badge.classList.add('pulse');
+          }
+          historyItems.forEach((item, idx) => {
+            const div = document.createElement('div');
+            div.className = 'film-item';
+            div.title = `#${item.frame_id} · ${item.timestamp}\n${item.file_path}`;
+            const img = document.createElement('img');
+            img.src = item.image_url;
+            img.alt = `frame ${item.frame_id}`;
+            const cap = document.createElement('span');
+            cap.textContent = `#${item.frame_id} ${item.timestamp.slice(11, 19)}`;
+            div.appendChild(img);
+            div.appendChild(cap);
+            div.onclick = () => openLightbox(idx);
+            box.appendChild(div);
+          });
+        } else {
+          badge.classList.remove('show');
+          closeFilmstrip();
         }
       } catch {}
     }
 
+    async function poll() {
+      try {
+        const res = await fetch('/api/status?ui=1&cid=' + encodeURIComponent(UI_CLIENT_ID));
+        const st = await res.json();
+        const hadActive = !!activeReqId;
+        const prevCount = lastHistoryCount;
+        applyStatus(st);
+        const curCount = st.total_captured ?? 0;
+        if (hadActive && !st.active_interactive && curCount !== prevCount) {
+          showToast('拍摄完成，已回传 ViMo X');
+        }
+        if (curCount !== prevCount) {
+          const isIncrease = prevCount >= 0 && curCount > prevCount;
+          lastHistoryCount = curCount;
+          await refreshHistory(isIncrease);
+        }
+      } catch {}
+    }
+
+    /* Initial slider visuals & poll loop */
+    updateSliderFill(document.getElementById('expSlider'));
+    updateSliderFill(document.getElementById('gainSlider'));
+    highlightExpPreset(10000);
     poll();
     setInterval(poll, 500);
   </script>
