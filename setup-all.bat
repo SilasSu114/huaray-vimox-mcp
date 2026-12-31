@@ -2,7 +2,7 @@
 title One-Click All-in-One Setup - Huaray Camera MCP for ViMo X
 cd /d "%~dp0"
 echo ========================================================================
-echo   Huaray Industrial Camera MCP - One-Click All-in-One Setup (v1.3.1)
+echo   Huaray Industrial Camera MCP - One-Click All-in-One Setup (v1.3.2)
 echo   1. Check Python and install Pillow if missing
 echo   2. Install all 5 ViMo X slash skills (/huaray-snap, /huaray-watch...)
 echo   3. Install & start silent background MCP service (--lazy-connect)

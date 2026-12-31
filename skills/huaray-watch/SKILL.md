@@ -15,7 +15,7 @@ description: 开启固定间隔连续抓拍或“变动静止 1 秒自动截屏�
 
 按以下步骤持续收集相机动态画面并用当前视觉模型逐帧分析：
 
-1. 先调用 `camera_status` 确认服务在线；若当前处于待机/未连接状态，后续 `capture_control` / `auto_swap_control` 会自动按需连接真实华睿相机（不要擅自切仿真；仅用户明确说明测试仿真或 USB 摄像头时才传对应 `backend`）。
+1. 先调用 `camera_status` 确认服务在线；若当前处于待机/未连接状态，后续 `capture_control` / `auto_swap_control` 会自动按需连接真实华睿相机并**自动在右侧贴边拉起工作台小窗**（若用户已在 ViMo X 右侧浏览器或小窗中打开则自动复用不重复弹；不要擅自切仿真，仅用户明确说明测试仿真或 USB 摄像头时才传对应 `backend`）。
 2. 如果用户希望先预览并由自己决定连拍节奏和张数（例如“让我先看看画面再连拍”），改用 `capture_interactive(default_mode="interval", default_count=3, default_interval_sec=2.0)`，等待用户确认并按 `capture_interactive_poll` 接住所有帧后统一分析。
 3. 如果用户要求**“每次换件自动拍 / 画面变动后静止超过 1 秒自动截屏”**：
    - 先调用 `auto_swap_control(action="start", mode="motion", hold_sec=1.0, skip_empty=true)`（默认 `motion` 模式不挑零件大小与颜色；如果用户需要跳过拿走零件后的空台面，提醒先清空台面调用一次 `auto_swap_control(action="calibrate_bg")` 做 5 帧空背景校准；只有用户明确要求防切边/传送带严格框选时才传 `mode="strict"`）；

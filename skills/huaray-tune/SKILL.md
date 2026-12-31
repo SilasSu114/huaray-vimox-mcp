@@ -8,7 +8,7 @@ description: 读取当前华睿相机合法范围，热更新手动曝光、增�
 
 注意：不同型号的华睿相机曝光和增益范围存在差异（多数工业面阵相机仅支持手动曝光，且增益下限为 `1.0`，不可传 `0`），**禁止硬编码固定参数上限**。若当前会话未挂载相机 MCP 工具或服务未启动，立即提示用户启动服务并在「设置 → MCP」中开启，**严禁**用 PowerShell 绕过 MCP 搜索/启动本地脚本或私自切仿真。
 
-1. 先调用 `camera_status` 读取当前曝光值、增益值、硬件实际 `exposure_range` 与 `gain_range`，以及当前 `white_balance`（`hw_mode`、`using_hw`、`dehaze`）状态。
+1. 先调用 `camera_status` 读取当前曝光值、增益值、硬件实际 `exposure_range` 与 `gain_range`，以及当前 `white_balance`（`hw_mode`、`using_hw`、`dehaze`）状态；调用 `camera_set_params` 调参时后端会自动按需拉起右侧贴边工作台小窗（已开则复用不重复弹），方便用户实时观察画面亮度与色彩变化。
 2. 依据用户反馈调整 `camera_set_params`：
    - 画面偏暗/过曝/反光：遵循**先调曝光、再小幅调增益**的原则在合法范围内写入 `exposure_us` / `gain`；
    - 画面泛黄/偏色：传 `auto_wb=true` 开启纯硬件连续白平衡（与 MV Viewer 连续白平衡一致），或对准中性底板传 `wb_once=true` 执行硬件单次白平衡校准；

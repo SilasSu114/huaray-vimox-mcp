@@ -68,7 +68,7 @@ except Exception:
     HAS_CV2 = False
 
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 BASE_DIR = Path(__file__).resolve().parent
 UI_PATH = BASE_DIR / "ui.html"
 CAPTURE_DIR = BASE_DIR / "captures"
@@ -2286,6 +2286,17 @@ class CameraService:
             on_hwnd_found=self._remember_popup_hwnd,
         )
 
+    def ensure_preview_open(self, query: str = "", force: bool = False) -> dict[str, Any]:
+        """Smart Dual-Mode wakeup: reuse open embedded/mini workbench, or pop right-docked mini-window once."""
+        url = self._ui_url + (f"?{query}" if query else "")
+        if not self._allow_explicit_popup:
+            return {"opened": False, "mode": "suppressed", "url": url}
+        if not force and self.is_ui_active():
+            return {"opened": False, "mode": "already_open", "url": url}
+        if not force and not self._allow_auto_popup:
+            return {"opened": False, "mode": "skipped", "url": url}
+        return self.open_preview(query=query)
+
     def create_interactive_request(
         self,
         prompt: str = "",
@@ -2701,8 +2712,14 @@ MCP_TOOLS = [
     },
     {
         "name": "open_preview_window",
-        "description": "在屏幕右侧贴边弹出独立极简暗黑预览小窗（约 460x740、置顶无地址栏，不遮挡 ViMo X 对话）；若用户已在 ViMo X 右侧「工具 → 浏览器」打开工作台，则可直接复用该嵌入式面板。",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "唤起右侧贴边纯黑极简置顶小窗（约 460x740，无地址栏、不遮挡 ViMo X 对话）；若当前已在 ViMo X 右侧「工具 → 浏览器」或已有小窗中打开，则默认幂等复用不重复弹窗（传 force=true 可强制新开）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force": {"type": "boolean", "default": False, "description": "是否无视已打开的预览页强制再开一个新小窗（默认 false）"},
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "capture_interactive",
@@ -2977,6 +2994,7 @@ class McpDispatcher:
                     backend=args.get("backend"),
                     webcam_index=args.get("webcam_index"),
                 )
+                self.cam.ensure_preview_open()
             return [{"type": "text", "text": json.dumps(st, ensure_ascii=False, indent=2)}]
 
         if name == "camera_set_params":
@@ -2989,10 +3007,11 @@ class McpDispatcher:
                     calibrate_once=bool(args.get("wb_once", False)),
                     dehaze=args.get("dehaze"),
                 )
+            self.cam.ensure_preview_open()
             return [{"type": "text", "text": json.dumps(st, ensure_ascii=False, indent=2)}]
 
         if name == "open_preview_window":
-            info = self.cam.open_preview()
+            info = self.cam.ensure_preview_open(force=bool(args.get("force", False)))
             return [{"type": "text", "text": json.dumps(info, ensure_ascii=False, indent=2)}]
 
         if name == "capture_interactive":
@@ -3029,6 +3048,7 @@ class McpDispatcher:
                 return _frame_to_mcp_content(frame)
             if action == "start":
                 st = self.cam.configure_capture(auto_capture=True, interval_sec=args.get("interval_sec"))
+                self.cam.ensure_preview_open()
                 return [{"type": "text", "text": "已开启固定间隔连续抓拍：\n" + json.dumps(st, ensure_ascii=False, indent=2)}]
             if action == "stop":
                 st = self.cam.configure_capture(auto_capture=False, interval_sec=args.get("interval_sec"))
@@ -3051,12 +3071,14 @@ class McpDispatcher:
                     edge_margin_pct=args.get("edge_margin_pct"),
                     require_complete=args.get("require_complete"),
                 )
+                self.cam.ensure_preview_open()
                 return [{"type": "text", "text": "已开启换件完整静止自动抓拍：\n" + json.dumps(st["auto_swap"], ensure_ascii=False, indent=2)}]
             if action == "stop":
                 st = self.cam.configure_auto_swap(enabled=False)
                 return [{"type": "text", "text": "已停止换件自动抓拍：\n" + json.dumps(st["auto_swap"], ensure_ascii=False, indent=2)}]
             if action == "calibrate_bg":
                 st = self.cam.configure_auto_swap(calibrate_bg=True)
+                self.cam.ensure_preview_open()
                 return [{"type": "text", "text": "已记录当前画面为空背景基准：\n" + json.dumps(st["auto_swap"], ensure_ascii=False, indent=2)}]
             if action == "clear_bg":
                 st = self.cam.configure_auto_swap(clear_bg=True)

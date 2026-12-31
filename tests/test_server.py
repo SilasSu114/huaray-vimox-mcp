@@ -356,7 +356,7 @@ def test_smart_dual_mode_and_auto_release_unit() -> None:
     cam._ui_close_grace_sec = 0.2
     mcp = srv.McpDispatcher(cam)
     try:
-        assert cam.status()["version"] == "1.3.1"
+        assert cam.status()["version"] == "1.3.2"
         # 1. Standby mode before connect: camera is NOT occupied
         assert cam.status()["connected"] is False
         assert cam.is_ui_active() is False
@@ -468,13 +468,50 @@ def test_smart_dual_mode_and_auto_release_unit() -> None:
             assert popup_skip["opened"] is False and popup_skip["mode"] == "skipped"
             cam.cancel_interactive(req3.request_id)
 
-            # 5. Explicit open_preview_window MCP tool -> launches
+            # 5. Explicit open_preview_window MCP tool -> launches once when inactive, deduplicates when active
             _, _, open_resp = mcp.handle_rpc(
                 {"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": "open_preview_window", "arguments": {}}},
                 session_id="unit-sid",
             )
             assert open_resp is not None and open_resp["result"]["isError"] is False
             assert mock_launch.call_count == prev_before_skip + 1
+
+            cam.note_ui_heartbeat("tab_open_dedup")
+            _, _, open_dedup = mcp.handle_rpc(
+                {"jsonrpc": "2.0", "id": 203, "method": "tools/call", "params": {"name": "open_preview_window", "arguments": {}}},
+                session_id="unit-sid",
+            )
+            assert open_dedup is not None and json.loads(open_dedup["result"]["content"][0]["text"])["mode"] == "already_open"
+            assert mock_launch.call_count == prev_before_skip + 1
+
+            # 5b. Other camera tools (/huaray-watch, /huaray-tune) also auto-open workbench when UI inactive, and dedup when active
+            cam.note_ui_closed("tab_open_dedup")
+            before_other = mock_launch.call_count
+            mcp.handle_rpc(
+                {"jsonrpc": "2.0", "id": 204, "method": "tools/call", "params": {"name": "camera_set_params", "arguments": {"exposure_us": 12000}}},
+                session_id="unit-sid",
+            )
+            assert mock_launch.call_count == before_other + 1, "camera_set_params should wake workbench when UI inactive"
+            mcp.handle_rpc(
+                {"jsonrpc": "2.0", "id": 205, "method": "tools/call", "params": {"name": "capture_control", "arguments": {"action": "start", "interval_sec": 2.0}}},
+                session_id="unit-sid",
+            )
+            assert mock_launch.call_count == before_other + 2, "capture_control(start) should wake workbench when UI inactive"
+            mcp.handle_rpc(
+                {"jsonrpc": "2.0", "id": 206, "method": "tools/call", "params": {"name": "capture_control", "arguments": {"action": "stop"}}},
+                session_id="unit-sid",
+            )
+            cam.note_ui_heartbeat("tab_watch")
+            mcp.handle_rpc(
+                {"jsonrpc": "2.0", "id": 207, "method": "tools/call", "params": {"name": "auto_swap_control", "arguments": {"action": "start"}}},
+                session_id="unit-sid",
+            )
+            assert mock_launch.call_count == before_other + 2, "auto_swap_control(start) must NOT duplicate when UI active"
+            mcp.handle_rpc(
+                {"jsonrpc": "2.0", "id": 208, "method": "tools/call", "params": {"name": "auto_swap_control", "arguments": {"action": "stop"}}},
+                session_id="unit-sid",
+            )
+            cam.note_ui_closed("tab_watch")
 
         # 6. Idle auto-release must NOT fire while auto_swap is active
         cam.configure_auto_swap(enabled=True)
@@ -556,7 +593,7 @@ def test_end_to_end_server() -> None:
         assert "no-store" in cc.lower(), f"Expected no-store Cache-Control on /, got {cc}"
         code, st_raw, _ = http_get("/api/status?ui=1")
         st = json.loads(st_raw.decode("utf-8"))
-        assert st["version"] == "1.3.1", f"Expected version 1.3.1, got {st.get('version')}"
+        assert st["version"] == "1.3.2", f"Expected version 1.3.2, got {st.get('version')}"
         assert st["connected"] is True and st["backend"] == "sim" and st["ui_active"] is True
 
         # 2. MCP initialize + tools/list
