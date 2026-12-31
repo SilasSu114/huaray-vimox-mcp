@@ -356,7 +356,7 @@ def test_smart_dual_mode_and_auto_release_unit() -> None:
     cam._ui_close_grace_sec = 0.2
     mcp = srv.McpDispatcher(cam)
     try:
-        assert cam.status()["version"] == "1.3.0"
+        assert cam.status()["version"] == "1.3.1"
         # 1. Standby mode before connect: camera is NOT occupied
         assert cam.status()["connected"] is False
         assert cam.is_ui_active() is False
@@ -556,7 +556,7 @@ def test_end_to_end_server() -> None:
         assert "no-store" in cc.lower(), f"Expected no-store Cache-Control on /, got {cc}"
         code, st_raw, _ = http_get("/api/status?ui=1")
         st = json.loads(st_raw.decode("utf-8"))
-        assert st["version"] == "1.3.0", f"Expected version 1.3.0, got {st.get('version')}"
+        assert st["version"] == "1.3.1", f"Expected version 1.3.1, got {st.get('version')}"
         assert st["connected"] is True and st["backend"] == "sim" and st["ui_active"] is True
 
         # 2. MCP initialize + tools/list
@@ -821,6 +821,89 @@ def test_end_to_end_server() -> None:
             proc.kill()
 
 
+def test_setup_vimox_mcp_yaml_unit() -> None:
+    """Verify setup_vimox.py safely handles all 4 cordis.patch.yml shapes with exact SHA-256 credentialRef."""
+    import setup_vimox
+
+    ref = setup_vimox.compute_credential_ref("huaray-camera", "http://127.0.0.1:8765/mcp")
+    assert ref.startswith("VIMOX_MCP_") and ref.endswith("_TOKEN") and len(ref) == len("VIMOX_MCP_") + 64 + len("_TOKEN")
+
+    # Case 1: existing disabled entry on same URL -> enables in place without duplicating
+    sample_existing = (
+        "- id: ui-chat\n"
+        "  name: \"@deepseek-ai/dsh-client-ui-chat\"\n"
+        "- id: vimox-mcp-manager\n"
+        "  name: \"@smartmore/vimox-mcp-manager\"\n"
+        "  config:\n"
+        "    presets:\n"
+        "      - id: vimox-mcp\n"
+        "        name: ViMo MCP\n"
+        "        transport: streamable-http\n"
+        "        url: https://vcloud.smartmore.com/v1/mcp\n"
+        "    customServers:\n"
+        "      - id: huaray-sim\n"
+        "        name: huaray-sim\n"
+        "        transport: streamable-http\n"
+        "        url: http://127.0.0.1:8765/mcp\n"
+        "        authentication: none\n"
+        "        credentialRef: VIMOX_MCP_TEST_TOKEN\n"
+        "        enabled: false\n"
+        "    presetEnabled: {}\n"
+    )
+    out1, info1 = setup_vimox.upsert_vimox_mcp_yaml(sample_existing)
+    assert info1["action"] == "enabled_existing" and info1["server_id"] == "huaray-sim"
+    assert "enabled: true" in out1 and "enabled: false" not in out1
+    assert out1.count("http://127.0.0.1:8765/mcp") == 1
+
+    # Case 2: customServers: [] -> populates huaray-camera
+    sample_empty = (
+        "- id: vimox-mcp-manager\n"
+        "  name: \"@smartmore/vimox-mcp-manager\"\n"
+        "  config:\n"
+        "    presets: []\n"
+        "    customServers: []\n"
+        "    presetEnabled: {}\n"
+    )
+    out2, info2 = setup_vimox.upsert_vimox_mcp_yaml(sample_empty)
+    assert info2["action"] == "added_server" and ref in out2 and "enabled: true" in out2
+
+    # Case 3: another custom server exists -> appends cleanly without removing it
+    sample_other = (
+        "- id: vimox-mcp-manager\n"
+        "  name: \"@smartmore/vimox-mcp-manager\"\n"
+        "  config:\n"
+        "    customServers:\n"
+        "      - id: other-mcp\n"
+        "        name: other-mcp\n"
+        "        transport: streamable-http\n"
+        "        url: https://example.com/mcp\n"
+        "        authentication: none\n"
+        "        credentialRef: VIMOX_MCP_OTHER_TOKEN\n"
+        "        enabled: true\n"
+        "    presetEnabled: {}\n"
+    )
+    out3, info3 = setup_vimox.upsert_vimox_mcp_yaml(sample_other)
+    assert info3["action"] == "added_server"
+    assert "other-mcp" in out3 and "huaray-camera" in out3 and ref in out3
+
+    # Case 4: no vimox-mcp-manager block -> appends block cleanly
+    sample_no_mgr = "- id: ui-chat\n  name: \"@deepseek-ai/dsh-client-ui-chat\"\n"
+    out4, info4 = setup_vimox.upsert_vimox_mcp_yaml(sample_no_mgr)
+    assert info4["action"] == "added_manager_block" and "vimox-mcp-manager" in out4 and ref in out4
+
+    # Disk write + backup + idempotency
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "cordis.patch.yml"
+        p.write_text(sample_empty, encoding="utf-8")
+        r1 = setup_vimox.register_vimox_mcp(patch_file=p)
+        assert r1["ok"] is True and r1["changed"] is True
+        assert (Path(td) / "cordis.patch.yml.bak").is_file()
+        r2 = setup_vimox.register_vimox_mcp(patch_file=p)
+        assert r2["ok"] is True and r2["changed"] is False
+
+    print("[PASS] Unit test: setup_vimox.py cordis.patch.yml upsert (4 cases + backup + idempotency)")
+
+
 if __name__ == "__main__":
     test_resilient_disk_write_unit()
     test_pure_png_fallback_unit()
@@ -828,5 +911,6 @@ if __name__ == "__main__":
     test_motion_mode_unit()
     test_white_balance_unit()
     test_smart_dual_mode_and_auto_release_unit()
+    test_setup_vimox_mcp_yaml_unit()
     test_end_to_end_server()
     print("\nALL TESTS PASSED!")

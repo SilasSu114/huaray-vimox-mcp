@@ -9,7 +9,7 @@ description: 检查华睿相机 MCP 连接状态、相机后端、自动释放�
 按以下步骤检查并确认当前相机 MCP 环境是否就绪：
 
 1. 调用 `camera_status` 读取当前服务状态（版本、后端类型 `huaray`/`webcam`/`sim`、连接状态、`idle_release_sec` 空闲自动释放秒数、`auto_released`、`exposure_range`、`gain_range`、`white_balance` 硬件白平衡与去灰状态、`auto_swap` 换件自动拍状态、`has_pillow`、预览地址 `ui_url`）。
-   - 如果提示找不到相机 MCP 工具或服务未连通，**立即停止**：明确引导用户先双击 `install-autostart.bat`（推荐：开机静默后台待机、不占相机，不影响 MV Viewer）或 `start-camera.bat`（无真机可用 `start-sim.bat` / `start-webcam.bat`），再到 **设置 → MCP → 添加服务器** 填入 `http://127.0.0.1:8765/mcp`（Token 留空）并确认开关已启用。
+   - 如果提示找不到相机 MCP 工具或服务未连通，**立即停止**：明确引导用户直接双击 **`setup-all.bat`**（一键一条龙装好 5 个 Skill、开机静默待机自启与 ViMo X MCP 配置，待机时不占 MV Viewer 相机），然后重启一次 ViMo X 即可永久生效（无真机测试可单独运行 `start-sim.bat` 或 `start-webcam.bat`）。
    - **硬约束**：严禁通过 Shell / PowerShell 搜索本地目录、复制或自行启动 `server.py`、绕过 MCP 直调 HTTP 接口，或私自用 `--sim` 仿真模式冒充相机连接。
 2. 如果服务在线且 `connected=false`：
    - 说明服务当前处于**待机/已自动释放状态（未占用相机，MV Viewer 可直接使用）**；无需在检查阶段强占相机，除非用户要求立刻测试连接。

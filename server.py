@@ -68,7 +68,7 @@ except Exception:
     HAS_CV2 = False
 
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 BASE_DIR = Path(__file__).resolve().parent
 UI_PATH = BASE_DIR / "ui.html"
 CAPTURE_DIR = BASE_DIR / "captures"

@@ -6,7 +6,11 @@
 
 ---
 
-## 核心特性（v1.3.0）
+## 核心特性（v1.3.1）
+
+0. **真正的一键一条龙安装（`setup-all.bat`）**
+   - 双击 **`setup-all.bat`** 一次自动完成全部 4 件事：① 检查 Python 与可选安装 Pillow → ② 安装全部 5 个 `/` Skill → ③ 注册并立刻启动开机后台静默待机服务（`--lazy-connect --idle-release 15`，**待机不占相机**）→ ④ 自动写入并启用 ViMo X 的 `huaray-camera` MCP 配置。
+   - 重启一次 ViMo X 后**永久生效**：以后开机不用再手动点 `.bat` 或进设置开开关，且不用时完全不占用 MV Viewer 相机。
 
 1. **极简暗黑全画幅取景器（对齐 ViMo X 视觉语言）**
    - `38px` 单行顶栏：连接状态、型号、等宽遥测（`FPS · 曝光 · 增益`）、缩放复位、**图钉置顶开关**、光学十字准星，以及可一键点停的定时拍标签。
@@ -29,7 +33,8 @@
 
 | 脚本 / 模式 | 作用 | 说明 |
 | --- | --- | --- |
-| **`install-autostart.bat`（推荐）** | 开机静默后台自启 | 无黑框、免管理员权限；默认 `--lazy-connect --idle-release 15`，**开机不占相机**，MV Viewer 零冲突（卸载用 `uninstall-autostart.bat`） |
+| **`setup-all.bat`（强烈推荐）** | **一键一条龙安装** | 一次搞定：装 5 个 Skill + 装开机静默待机自启 + 自动写入并启用 ViMo X MCP 配置，装完重启一次 ViMo X 永久可用，且待机不占 MV Viewer |
+| **`install-autostart.bat`** | 仅安装开机静默自启 | 无黑框、免管理员权限；默认 `--lazy-connect --idle-release 15`，**开机不占相机**（卸载用 `uninstall-autostart.bat`） |
 | **`start-camera.bat`** | 华睿真机前台启动 | 适配 Huaray / iRAYPLE IMV GigE & USB3 面阵相机；自动搜索 `MVSDKmd.dll` 并探测曝光/增益合法范围，控制台按 `O` 键随时重开小窗 |
 | **`start-sim.bat`** | 仿真测试模式 | 显式软件仿真（无硬件时联调 UI / MCP / Skill），默认只预览不自动连拍 |
 | **`start-webcam.bat`** | 普通 USB 摄像头 | 需 `opencv-python`，方便用电脑自带/USB 摄像头测试实拍流程 |
@@ -39,39 +44,32 @@
 
 ---
 
-## 快速上手（3 步在 ViMo X 中用起来）
+## 快速上手（双击一次 `setup-all.bat` 一条龙搞定）
 
-### 第 1 步：准备 Python 环境
+### 第 1 步：准备 Python 环境（仅首次）
 
-推荐安装独立 **Python 3.11+**（安装时勾选 **Add python.exe to PATH**），在本项目根目录安装依赖：
+安装独立 **Python 3.11+**（勾选 **Add python.exe to PATH**），在本项目根目录安装依赖：
 
 ```powershell
 pip install -r requirements.txt
 ```
 
-- 仅 `numpy` 也可运行（无 `pillow` 时自动降级为纯 Python PNG 编码）；强烈建议装 `pillow` 开启更快的 JPEG 编码。
+- 仅 `numpy` 也可运行（无 `pillow` 时自动降级为纯 Python PNG 编码）；`setup-all.bat` 也会自动尝试补装 `pillow`。
 - 如需使用普通 USB 摄像头测试，再执行 `pip install opencv-python`。
 - 若连接真实华睿工业相机，需先安装华睿官方 **MV Viewer**（默认会带有 `MVSDKmd.dll`）。
 
-### 第 2 步：启动本地服务 + 挂载 ViMo X MCP
+### 第 2 步：双击 `setup-all.bat`（一条龙全自动完成）
 
-1. 启动本地 MCP 服务（任选一种，启动时默认不弹窗）：
-   - 长期免手动启动（实训室/日常推荐）：双击 `install-autostart.bat`
-   - 临时接华睿真机：双击 `start-camera.bat`
-   - 无相机先体验：双击 `start-sim.bat`
-2. 打开 **ViMo X → 设置 → MCP → 添加服务器**：
-   - **名称**：`huaray-camera`
-   - **服务器 URL**：`http://127.0.0.1:8765/mcp`
-   - **Bearer Token**：**留空**
-   - 点击 **添加 MCP 服务器** 验证通过即可。
+双击根目录的 **`setup-all.bat`**，会自动按顺序完成：
+1. 把 `skills/` 下的 5 个 `/` Skill 装进本机所有 ViMo X 项目；
+2. 安装并立刻启动开机静默后台服务（`--lazy-connect --idle-release 15`，无黑框、**待机不占 MV Viewer 相机**）；
+3. 自动把 `huaray-camera`（`http://127.0.0.1:8765/mcp`，`enabled: true`）写入 ViMo X 配置（自动备份 `.bak`）。
 
-> **注意**：务必先启动服务（看到 `8765` 就绪），再去 ViMo X 里点「添加 MCP 服务器」，否则 ViMo X 校验连通性会提示无法验证。
+> 装完如果 ViMo X 正开着，**关闭并重开一次 ViMo X** 即可永久生效；之后每次开机直接开 ViMo X 输入 `/` 就能用，不再需要手动点 `.bat` 或进设置开 MCP。
 
-### 第 3 步：一键安装 5 个 `/` 快捷 Skill
+（如需手动分步启动：临时接真机用 `start-camera.bat`，无相机体验用 `start-sim.bat`，手动装 Skill 用 `install-skills.bat`，卸载开机自启用 `uninstall-autostart.bat`。）
 
-双击运行 **`install-skills.bat`**，会自动把 `skills/` 下的 5 个 Skill 安装到本机所有 ViMo X 工程的 `.agents/skills/` 目录（也支持传自定义目录 `install-skills.bat "D:\path\.agents\skills"`）。
-
-安装后在 ViMo X **新建一个对话**，输入框打 `/` 即可直接调用：
+安装后在 ViMo X 输入框打 `/` 即可直接调用：
 
 | Slash 命令 | 作用 |
 | --- | --- |
