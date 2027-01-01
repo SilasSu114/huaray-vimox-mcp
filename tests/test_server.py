@@ -356,7 +356,7 @@ def test_smart_dual_mode_and_auto_release_unit() -> None:
     cam._ui_close_grace_sec = 0.2
     mcp = srv.McpDispatcher(cam)
     try:
-        assert cam.status()["version"] == "1.3.2"
+        assert cam.status()["version"] == "1.3.3"
         # 1. Standby mode before connect: camera is NOT occupied
         assert cam.status()["connected"] is False
         assert cam.is_ui_active() is False
@@ -593,7 +593,7 @@ def test_end_to_end_server() -> None:
         assert "no-store" in cc.lower(), f"Expected no-store Cache-Control on /, got {cc}"
         code, st_raw, _ = http_get("/api/status?ui=1")
         st = json.loads(st_raw.decode("utf-8"))
-        assert st["version"] == "1.3.2", f"Expected version 1.3.2, got {st.get('version')}"
+        assert st["version"] == "1.3.3", f"Expected version 1.3.3, got {st.get('version')}"
         assert st["connected"] is True and st["backend"] == "sim" and st["ui_active"] is True
 
         # 2. MCP initialize + tools/list

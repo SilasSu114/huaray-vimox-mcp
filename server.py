@@ -68,7 +68,7 @@ except Exception:
     HAS_CV2 = False
 
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 BASE_DIR = Path(__file__).resolve().parent
 UI_PATH = BASE_DIR / "ui.html"
 CAPTURE_DIR = BASE_DIR / "captures"
@@ -351,10 +351,10 @@ def _set_window_topmost_win32(
         z_after = -1 if pinned else -2
         if geometry is not None:
             win_x, win_y, win_w, win_h = geometry
-            flags = 0x0040  # SWP_SHOWWINDOW
+            flags = 0x0040 | 0x0020  # SWP_SHOWWINDOW | SWP_FRAMECHANGED (repaint Win10 dark titlebar)
             ok = bool(user32.SetWindowPos(hwnd, z_after, int(win_x), int(win_y), int(win_w), int(win_h), flags))
         else:
-            flags = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            flags = 0x0001 | 0x0002 | 0x0010 | 0x0020  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED
             ok = bool(user32.SetWindowPos(hwnd, z_after, 0, 0, 0, 0, flags))
         # Verify actual extended style bit WS_EX_TOPMOST (0x00000008)
         ex_style = int(user32.GetWindowLongW(hwnd, -20))
